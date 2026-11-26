@@ -22,10 +22,11 @@
 //! - **重置防御**：Unlock 失败后下次 Lock 前 child.reset()/重建
 
 use crate::sys::com::apo_interfaces::{
-    IAudioProcessingObject, IAudioProcessingObjectConfiguration, IAudioProcessingObjectRT,
+    IAudioMediaType, IAudioProcessingObject, IAudioProcessingObjectConfiguration,
+    IAudioProcessingObjectRT,
 };
 use crate::sys::com::apo_types::{
-    APO_CONNECTION_DESCRIPTOR, APO_CONNECTION_PROPERTY, REFERENCE_TIME,
+    APO_CONNECTION_DESCRIPTOR, APO_CONNECTION_PROPERTY, APO_REG_PROPERTIES, REFERENCE_TIME,
 };
 use crate::sys::com::prelude::{
     CLSCTX_ALL, CoCreateInstance, E_POINTER, GUID, HRESULT, IUnknown, Interface, S_OK,
@@ -117,7 +118,185 @@ impl ChildApo {
             .unwrap_or_else(|e| e.into())
     }
 
+    /// 获取子 APO 注册属性（`GetRegistrationProperties`）。
+    ///
+    /// # Safety
+    ///
+    /// 调用方负责通过 `CoTaskMemFree` 释放 `*pp_props`。
+    #[expect(
+        dead_code,
+        reason = "IAudioProcessingObject 接口方法，父 APO 暂无调用方"
+    )]
+    pub unsafe fn get_registration_properties(
+        &self,
+        pp_props: *mut *mut APO_REG_PROPERTIES,
+    ) -> HRESULT {
+        if pp_props.is_null() {
+            return E_POINTER;
+        }
+        // windows-rs: GetRegistrationProperties() -> Result<*mut APO_REG_PROPERTIES>。
+        // SAFETY: self.iapo 有效；返回的注册属性指针由子 APO 拥有，调用方不得释放。
+        match unsafe { self.iapo.GetRegistrationProperties() } {
+            Ok(ptr) => {
+                // SAFETY: pp_props 已在上方做非空检查（E_POINTER 分支），COM 契约保证
+                // 它指向可写的 *mut APO_REG_PROPERTIES。
+                unsafe { *pp_props = ptr };
+                S_OK
+            }
+            Err(e) => e.into(),
+        }
+    }
+
+    /// 初始化子 APO（`Initialize`，同传父 APOInit 数据，与 EAPO 一致）。
+    ///
+    /// # Safety
+    ///
+    /// `pby_data` 必须指向有效的 `cb_data_size` 字节缓冲区。
+    #[expect(
+        dead_code,
+        reason = "IAudioProcessingObject 接口方法，父 APO 暂无调用方"
+    )]
+    pub unsafe fn initialize(&self, cb_data_size: u32, pby_data: *const u8) -> HRESULT {
+        // windows-rs: Initialize(pbydata: &[u8])，由 slice 长度推导 cbdatasize。
+        if pby_data.is_null() && cb_data_size > 0 {
+            return E_POINTER;
+        }
+        // SAFETY: 调用方保证缓冲区有效；slice 生命周期仅覆盖此调用。
+        let data = if cb_data_size == 0 {
+            &[][..]
+        } else {
+            // SAFETY: 调用方（引擎）保证 pby_data 指向 cb_data_size 个已初始化字节；
+            // 这里只构造只读切片，生命周期不超过本次 Initialize 调用。
+            unsafe { std::slice::from_raw_parts(pby_data, cb_data_size as usize) }
+        };
+        // SAFETY: self.iapo 有效；data 为上述只读切片，调用期间存活。
+        unsafe { self.iapo.Initialize(data) }
+            .map(|_| S_OK)
+            .unwrap_or_else(|e| e.into())
+    }
+
+    /// 检查输入格式是否支持（`IsInputFormatSupported`）。
+    ///
+    /// - `p_opposite`：对端格式，可能为 None（无对端）
+    /// - `p_requested`：请求格式，由父接口转发（非空）
+    /// - `pp_supported`：COM 输出，调用方分配、子 APO 写入支持格式接口指针（调用方负责 Release）
+    ///
+    /// # Safety
+    ///
+    /// `pp_supported` 必须有效（COM 输出指针）。
+    #[expect(
+        dead_code,
+        reason = "IAudioProcessingObject 接口方法，父 APO 暂无调用方"
+    )]
+    pub unsafe fn is_input_format_supported(
+        &self,
+        p_opposite: Option<&IAudioMediaType>,
+        p_requested: Option<&IAudioMediaType>,
+        pp_supported: *mut *mut IAudioMediaType,
+    ) -> HRESULT {
+        // SAFETY: pp_supported 由调用方契约保证有效（# Safety）；self.iapo 为
+        // ChildApo 持有的有效接口引用，a/b 由 COM 契约保证有效；resolve_supported
+        // 仅按 COM 契约转发到 self.iapo 的格式协商接口。
+        unsafe {
+            self.resolve_supported(p_opposite, p_requested, pp_supported, |a, b| {
+                self.iapo.IsInputFormatSupported(a, b)
+            })
+        }
+    }
+
+    /// 检查输出格式是否支持（`IsOutputFormatSupported`）。
+    ///
+    /// 同 `is_input_format_supported` 语义。
+    ///
+    /// # Safety
+    ///
+    /// `pp_supported` 必须有效（COM 输出指针）。
+    #[expect(
+        dead_code,
+        reason = "IAudioProcessingObject 接口方法，父 APO 暂无调用方"
+    )]
+    pub unsafe fn is_output_format_supported(
+        &self,
+        p_opposite: Option<&IAudioMediaType>,
+        p_requested: Option<&IAudioMediaType>,
+        pp_supported: *mut *mut IAudioMediaType,
+    ) -> HRESULT {
+        // SAFETY: pp_supported 由调用方契约保证有效（# Safety）；self.iapo 为
+        // ChildApo 持有的有效接口引用，a/b 由 COM 契约保证有效；resolve_supported
+        // 仅按 COM 契约转发到 self.iapo 的格式协商接口（输出侧）。
+        unsafe {
+            self.resolve_supported(p_opposite, p_requested, pp_supported, |a, b| {
+                self.iapo.IsOutputFormatSupported(a, b)
+            })
+        }
+    }
+
+    /// 格式协商公共出口：调用具体接口方法，把返回的 `IAudioMediaType` 以 COM 输出指针移交。
+    ///
+    /// # Safety
+    /// `pp_supported` 必须是有效的 COM 输出指针；`call` 由调用方保证只调用格式协商接口。
+    #[expect(dead_code, reason = "格式协商公共出口，由上述两个接口方法调用")]
+    unsafe fn resolve_supported<F>(
+        &self,
+        p_opposite: Option<&IAudioMediaType>,
+        p_requested: Option<&IAudioMediaType>,
+        pp_supported: *mut *mut IAudioMediaType,
+        call: F,
+    ) -> HRESULT
+    where
+        F: FnOnce(
+            Option<&IAudioMediaType>,
+            Option<&IAudioMediaType>,
+        ) -> windows::core::Result<IAudioMediaType>,
+    {
+        if pp_supported.is_null() {
+            return E_POINTER;
+        }
+        match call(p_opposite, p_requested) {
+            Ok(supported) => {
+                // 返回的接口引用 +1（from_abi）；ManuallyDrop 防泄漏，as_raw 取指针移交调用方
+                // （调用方负责最终 Release）。
+                let leaked = std::mem::ManuallyDrop::new(supported);
+                // SAFETY: pp_supported 由调用方保证非空可写（resolve_supported 已检查）；
+                // ManuallyDrop 表示该接口引用的所有权移交调用方，本处不释放。
+                unsafe { *pp_supported = Interface::as_raw(&*leaked) as *mut _ };
+                S_OK
+            }
+            Err(e) => e.into(),
+        }
+    }
+
+    /// 获取输入通道数（`GetInputChannelCount`）。
+    #[expect(
+        dead_code,
+        reason = "IAudioProcessingObject 接口方法，父 APO 暂无调用方"
+    )]
+    pub fn get_input_channel_count(&self, p_count: *mut u32) -> HRESULT {
+        if p_count.is_null() {
+            return E_POINTER;
+        }
+        // SAFETY: self.iapo 是本结构持有的有效 COM 接口引用；无参数、返回值即通道数。
+        match unsafe { self.iapo.GetInputChannelCount() } {
+            Ok(count) => {
+                // SAFETY: p_count 已在上方做非空检查，COM 契约保证其可写。
+                unsafe { *p_count = count };
+                S_OK
+            }
+            Err(e) => e.into(),
+        }
+    }
+
     // ── IAudioProcessingObjectRT 委托 ────────────────────────────────────────
+
+    /// 子 APO 计算输出帧数（`CalcOutputFrames`）。
+    #[expect(
+        dead_code,
+        reason = "IAudioProcessingObjectRT 接口方法，父 APO 暂无调用方"
+    )]
+    pub fn calc_output_frames(&self, input_frames: u32) -> u32 {
+        // SAFETY: self.iapo_rt 是有效的 COM 接口引用，入参与返回值都是纯数值。
+        unsafe { self.iapo_rt.CalcOutputFrames(input_frames) }
+    }
 
     /// 子 APO 实时处理（`APOProcess`，每帧调用一次）。
     ///
