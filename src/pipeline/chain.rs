@@ -1,10 +1,10 @@
-//! pipeline/chain.rs — Filter 链执行 + 延迟累计（规范 4.5）
+//! pipeline/chain.rs — Filter 链执行 + 延迟累计
 //!
 //! 工作在去交织空间。不拥有缓冲区，接受外部传入。
 
 use crate::pipeline::dsp::filter::Filter;
 
-/// Filter 链——按序执行 Filter。
+/// Filter 链，按序执行 Filter。
 pub struct Chain {
     filters: Vec<Box<dyn Filter>>,
     total_latency: u32,
@@ -69,7 +69,7 @@ impl Chain {
 
     /// 是否为空链。
     ///
-    /// `process_audio` 据此走零拷贝快路径——空链时去交织缓冲原样即输出。
+    /// `process_audio` 据此走零拷贝快路径：空链时去交织缓冲原样即输出。
     pub fn is_empty(&self) -> bool {
         self.filters.is_empty()
     }

@@ -1,8 +1,8 @@
-//! config/error.rs — 配置解析专用错误类型（规范 6.0）
+//! config/error.rs — 配置解析专用错误类型
 
 /// 配置解析错误类型。
 ///
-/// `ConditionFalse` 不作为错误返回——条件不满足时跳过行即可，不影响解析流程。
+/// `ConditionFalse` 不作为错误返回，条件不满足时跳过行即可，不影响解析流程。
 /// 变体名与 Display 文案为对外错误信息契约，调整需同步 CLI/App 文案。
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum ConfigError {

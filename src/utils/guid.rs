@@ -46,7 +46,7 @@ pub fn parse_guid_string(s: &str) -> Option<GUID> {
     }
     // data4 共 16 个 hex 字符 = 8 字节：parts[3](4 字符) + parts[4](12 字符)。
     // 每 2 个 hex 字符 = 1 字节；旧实现按每字符 1 字节写 data4[i+4] 越界
-    // （data4 仅 [u8; 8]）——EAPO REG_SZ 真实 GUID 解析触发后 panic，已修正。
+    // （data4 仅 [u8; 8]）。EAPO REG_SZ 真实 GUID 解析会触发 panic，此处已修正。
     let hex4 = format!("{}{}", parts[3], parts[4]);
     let hex = hex4.as_bytes();
     let mut data4 = [0u8; 8];

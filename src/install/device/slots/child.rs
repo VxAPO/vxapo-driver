@@ -100,7 +100,7 @@ pub fn get_original_post_mix(slots: &[SlotValue; 5], mode: InstallMode) -> Strin
 /// VxAPO 独立安装信息区键路径（install 5.3，全量判定依据）。
 ///
 /// **路径隔离**：禁止读写 EAPO 的
-/// `HKLM\SOFTWARE\EqualizerAPO\Child APOs`（EAPO childApoPath，RegistryHelper.h 33）——
+/// `HKLM\SOFTWARE\EqualizerAPO\Child APOs`（EAPO childApoPath），
 /// VxAPO 用独立的 `HKLM\SOFTWARE\VxAPO` 根，避免污染 EAPO 安装信息区。
 pub const CHILD_APO_PATH_ROOT: &str = r"HKLM\SOFTWARE\VxAPO\Child APOs";
 
@@ -129,7 +129,7 @@ impl ChildApoKind {
 /// - 存在 → 重装 / 失守重装 → 走**非全量路径**（槽位覆盖或保留旧 childapo）。
 ///
 /// 私有路径保证：只由 install_endpoint 写、uninstall_endpoint 删（卸载必删整个键）；
-/// 第三方 APO 软件不会写它（各软件只操作自己的私有路径）——存在性即充分判定。
+/// 第三方 APO 软件不会写它（各软件只操作自己的私有路径），存在性即充分判定。
 pub fn child_apo_key_exists(device_guid: &str) -> bool {
     let key_path = format!("{}\\{}", CHILD_APO_PATH_ROOT, device_guid);
     // CHILD_APO_PATH_ROOT 含 HKLM\ 前缀（split_key 拆分为 root + 子键）。
@@ -140,13 +140,13 @@ pub fn child_apo_key_exists(device_guid: &str) -> bool {
     RegKey::open(root, sub_key).is_ok()
 }
 
-/// 读取子 APO GUID（object 7.1.8， 三处矛盾消解）。
+/// 读取子 APO GUID。
 ///
 /// 运行期 `Initialize` 用端点 GUID 反查安装信息区：
 /// `HKLM\SOFTWARE\VxAPO\Child APOs\{deviceGuid}\{PreMixChild|PostMixChild}`。
 /// 返回 `None` = 键或值不存在 / 值为空 / 格式非法（降级为无子 APO）。
 ///
-/// *注意*：与 FxProperties 槽位无关——这是 VxAPO 独立安装信息区
+/// *注意*：与 FxProperties 槽位无关，这是 VxAPO 独立安装信息区
 /// （install 5.3），非 `{d04e05a6-...},{index}` 槽位值。
 pub fn read_child_apo_guid(device_guid: &str, kind: ChildApoKind) -> Option<GUID> {
     let key_path = format!("{}\\{}", CHILD_APO_PATH_ROOT, device_guid);
@@ -160,7 +160,7 @@ pub fn read_child_apo_guid(device_guid: &str, kind: ChildApoKind) -> Option<GUID
 /// 拆分 `HKLM\...` 完整路径为(root HKEY, 子键路径)。
 ///
 /// 支持 `HKLM\` 前缀（CHILD_APO_PATH_ROOT 带根）。其他根（HKCU/HKCR/HKU）
-/// 当前无使用点，返回 None（保守——不猜测不存在的调用场景）。
+/// 当前无使用点，返回 None（不猜测不存在的调用场景）。
 pub(super) fn split_path(path: &str) -> Option<(windows::Win32::System::Registry::HKEY, &str)> {
     let (root_str, rest) = path.split_once('\\')?;
     match root_str.to_ascii_uppercase().as_str() {

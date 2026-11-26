@@ -1,4 +1,4 @@
-//! install/selector/operation.rs — 设备 APO 安装/卸载执行 + 事务回滚（规范 5.5.2）
+//! install/selector/operation.rs — 设备 APO 安装/卸载执行 + 事务回滚
 //!
 //! 职责：
 //! - `install_endpoint`： 完整 7 步安装，Transaction 保护，失败自动回滚

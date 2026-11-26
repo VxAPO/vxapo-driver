@@ -16,7 +16,7 @@ use crate::sys::com::prelude::{CoTaskMemAlloc, E_OUTOFMEMORY, HRESULT, guid_to_s
 
 /// `Initialize`：解析端点 GUID、创建子 APO、确定 per-device 配置路径。
 ///
-/// 数据非法时仍初始化成功并降级默认配置，不阻断 APO 加载（object 7.1.8）。
+/// 数据非法时仍初始化成功并降级默认配置，不阻断 APO 加载。
 pub(crate) fn initialize(
     apo: &ApoObject_Impl,
     cb_data_size: u32,
@@ -32,7 +32,7 @@ pub(crate) fn initialize(
         .transition(ApoState::Created, ApoState::Initialized)
         .map_err(|e| windows::core::Error::from(HRESULT::from(e)))?;
 
-    // 3. 解析 APOInitSystemEffects → 端点 GUID + 子 APO（object 7.1.8）。
+    // 3. 解析 APOInitSystemEffects → 端点 GUID + 子 APO。
     let endpoint_guid = if valid_init_data {
         // SAFETY: valid_init_data 为真表示 pby_data 非空且 cb_data_size 足够容纳
         // APOInitSystemEffects（上方校验），该结构为 repr(C) 且由引擎按此布局写入；
@@ -79,7 +79,7 @@ pub(crate) fn initialize(
     // 5b. 运行期自愈（每端点每进程一次）：Windows 重新枚举/重启后可能从驱动模板
     //     把微软 CAPX 重新灌回 `MSFX\N`，与 VxAPO 同时加载导致断断续续/慢放。
     //     仅在端点首次 Initialize 时按端点自愈接管（audiodg 重启即重新执行）；
-    //     后续 Initialize 直接跳过——避免每次建流都做注册表遍历 + 文件 I/O
+    //     后续 Initialize 直接跳过，避免每次建流都做注册表遍历 + 文件 I/O
     //     （切歌/暂停恢复卡顿根因）。失败仅降级日志，不阻塞初始化。
     if let Some(eg) = endpoint_guid {
         let eg_str = guid_to_string(&eg);
@@ -93,15 +93,15 @@ pub(crate) fn initialize(
                     }
                 }
                 Err(_) => {
-                    // 端点路径找不到（虚拟设备/已拔出）→ 无需接管。
+                    // 端点路径找不到（虚拟设备/已拔出）→ 跳过接管。
                 }
             }
         }
     }
 
-    // 5. per-device 配置路径（object 7.1.8）。
+    // 5. per-device 配置路径。
     let path = if valid_init_data {
-        // SAFETY: 同上——valid_init_data 保证指针与尺寸有效；此处只是再次解释同一块
+        // SAFETY: valid_init_data 保证指针与尺寸有效；此处只是再次解释同一块
         // 内存以解析 per-device 配置路径，引用不逃逸出本函数。
         let init = unsafe { &*(pby_data as *const APOInitSystemEffects) };
         resolve_config_path(Some(init))

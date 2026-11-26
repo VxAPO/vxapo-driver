@@ -2,7 +2,7 @@
 //!
 //! 背景：Windows 重新枚举音频端点后端点 GUID 会变化，老端点键
 //! （`...\MMDevices\Audio\{Render|Capture}\{oldGuid}`）可能被**整体删除**，
-//! 此时无法再从句柄读出老端点的设备实例 ID——`stale.rs` 的配对会退化为
+//! 此时无法再从句柄读出老端点的设备实例 ID，`stale.rs` 的配对会退化为
 //! 「unmatched」。本模块提供不依赖老端点键的身份来源：
 //!
 //! 1. **活跃端点 Properties**（只读）：实例 ID / 硬件 ID / 产品名 / 接口名；
@@ -11,7 +11,7 @@
 //!    `{0.0.0.00000000}.{guid}`，采集端点前缀为 `{0.0.1.00000000}`）。
 //!    该属性保留 GUID 刷新前的老 GUID，是当前唯一现成的新老联动关系；
 //! 3. **VxAPO 记录键**（`HKLM\SOFTWARE\VxAPO\Child APOs\{guid}`）：安装/迁移
-//!    时把身份落盘成**值**（不是子键——`stale.rs` 的 `copy_values` 只搬值，
+//!    时把身份落盘成**值**（子键形式会丢：`stale.rs` 的 `copy_values` 只搬值，
 //!    写成子键会在迁移时静默丢失）。
 //!
 //! 边界：只读端点注册表 + 读写 VxAPO 记录键值；不做安装/卸载决策。
@@ -64,7 +64,7 @@ pub const VALUE_ENDPOINT_HISTORY: &str = "EndpointHistory";
 // 数据结构
 // ══════════════════════════════════════════════════════════════════════════════
 
-/// 一个音频端点的稳定身份（可全部为空——属性缺失时降级）。
+/// 一个音频端点的稳定身份（属性缺失时降级为空）。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EndpointIdentity {
     /// 归一化设备实例 ID（大写；`{1}.` 前缀已去）。
@@ -239,7 +239,7 @@ pub fn identity_from_values(values: &HashMap<String, RegValue>) -> EndpointIdent
 /// 写身份值到记录键。
 ///
 /// `history` 为**已合并**的端点 GUID 列表（调用方负责并集：旧值 ∪ 活跃历史 ∪
-/// 当前 GUID）——只写非空项，避免用空值覆盖已有数据。
+/// 当前 GUID），只写非空项，避免用空值覆盖已有数据。
 pub fn write_identity_values(
     info: &RegKey,
     identity: &EndpointIdentity,

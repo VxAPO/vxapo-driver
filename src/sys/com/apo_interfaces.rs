@@ -1,4 +1,4 @@
-//! sys/com/apo_interfaces.rs — APO 接口 re-export + IID 常量（规范 3.2，修正版）
+//! sys/com/apo_interfaces.rs — APO 接口 re-export + IID 常量
 //!
 //! 职责：re-export windows-rs 0.62.2 已提供的 4 个 APO 接口结构体
 //! （IAudioMediaType、IAudioProcessingObject、IAudioProcessingObjectRT、
@@ -20,16 +20,16 @@ use crate::sys::com::prelude::{GUID, Interface};
 // 4 个 APO 接口结构体 re-export（windows-rs 提供，非自定义 trait）
 // ══════════════════════════════════════════════════════════════════════════════
 
-/// 音频媒体类型接口——格式协商用（windows-rs 结构体）。
+/// 音频媒体类型接口，格式协商用（windows-rs 结构体）。
 pub use windows::Win32::Media::Audio::Apo::IAudioMediaType;
 
-/// 基础 APO 接口——注册、格式协商、延迟查询（windows-rs 结构体）。
+/// 基础 APO 接口，覆盖注册、格式协商、延迟查询（windows-rs 结构体）。
 pub use windows::Win32::Media::Audio::Apo::IAudioProcessingObject;
 
-/// 实时处理接口——APOProcess 在多媒体实时线程上调用（windows-rs 结构体）。
+/// 实时处理接口，APOProcess 在多媒体实时线程上调用（windows-rs 结构体）。
 pub use windows::Win32::Media::Audio::Apo::IAudioProcessingObjectRT;
 
-/// 配置接口——锁定/解锁处理流程（windows-rs 结构体）。
+/// 配置接口，负责锁定/解锁处理流程（windows-rs 结构体）。
 pub use windows::Win32::Media::Audio::Apo::IAudioProcessingObjectConfiguration;
 
 // ── 对应 _Impl traits（#[implement] 实现对象时使用）───────────────────────────
@@ -38,7 +38,7 @@ pub use windows::Win32::Media::Audio::Apo::IAudioProcessingObjectConfiguration_I
 pub use windows::Win32::Media::Audio::Apo::IAudioProcessingObjectRT_Impl;
 
 // IAudioSystemEffects（marker 接口，EAPO 对齐）：`_Impl` 空体（windows-rs 0.62.2
-// Apo/mod.rs:1109 `pub trait IAudioSystemEffects_Impl: IUnknownImpl {}`）——
+// Apo/mod.rs:1109 `pub trait IAudioSystemEffects_Impl: IUnknownImpl {}`），
 // 独立父槽位（SFX/MFX/EFX）时引擎 QI 此接口确认「系统效果」，缺失则拒载。
 pub use windows::Win32::Media::Audio::Apo::IAudioSystemEffects;
 pub use windows::Win32::Media::Audio::Apo::IAudioSystemEffects_Impl;
@@ -65,7 +65,7 @@ pub const IID_IAUDIO_MEDIA_TYPE: GUID = IAudioMediaType::IID;
 // ── 3 个系统接口 IID（从 windows-rs 直接引用）────────────────────────────────
 
 // 这 3 个接口由 Windows 实现（非 APO 实现），APO 侧仅需 IID 用于 QueryInterface 查询。
-// IAudioSystemEffects 已在上面 pub use（APO 侧需实现该 marker 接口），此处不再重复引入。
+// IAudioSystemEffects 已在上面 pub use（APO 侧需实现该 marker 接口），此处省去重复引入。
 
 // 以下两个接口类型仅用于 cfg(test) 下的 IID 常量。
 #[cfg(test)]

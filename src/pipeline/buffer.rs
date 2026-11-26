@@ -1,4 +1,4 @@
-//! pipeline/buffer.rs — 缓冲区描述与状态判定（规范 4.2）
+//! pipeline/buffer.rs — 缓冲区描述与状态判定
 
 use crate::sys::com::apo_types::{
     APO_BUFFER_FLAGS, APO_CONNECTION_PROPERTY, BUFFER_INVALID, BUFFER_SILENT, BUFFER_VALID,
@@ -9,7 +9,7 @@ use crate::sys::com::apo_types::{
 const SILENCE_THRESHOLD: f32 = 1e-10;
 
 #[allow(dead_code)] // 死簇：仅被已死的调用链引用，删除需整链评估
-/// 缓冲区信息——封装 APO_CONNECTION_PROPERTY 的字段。
+/// 缓冲区信息，封装 APO_CONNECTION_PROPERTY 的字段。
 pub(crate) struct BufferInfo {
     pub ptr: *mut f32,
     pub valid_frames: usize,
@@ -70,7 +70,7 @@ impl BufferInfo {
     }
 }
 
-/// 缓冲区处理动作（规范 4.2）。
+/// 缓冲区处理动作。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BufferAction {
     /// 正常处理。

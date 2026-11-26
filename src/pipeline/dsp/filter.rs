@@ -1,4 +1,4 @@
-//! pipeline/dsp/filter.rs — Filter trait + DspContext + 通道/阶段标记（规范 4.9）
+//! pipeline/dsp/filter.rs — Filter trait + DspContext + 通道/阶段标记
 //!
 //! 职责：纯 Rust 定义，不包含任何 Windows API 依赖。
 //!
@@ -55,7 +55,7 @@ pub trait Filter: Send + Sync + std::fmt::Debug {
     #[allow(dead_code)] // 死簇：仅被已死的调用链引用，删除需整链评估
     /// 是否就地处理（in-place）。
     ///
-    /// 默认 true：滤波器直接修改传入的 `samples` 缓冲，无需额外中间副本。
+    /// 默认 true：滤波器直接修改传入的 `samples` 缓冲，省去额外中间副本。
     /// 若某滤波器 `false`，Chain 需在调用其 `process` 前保存输入副本（未来落点；
     /// 当前内置滤波器均返回 true）。
     fn is_in_place(&self) -> bool {
@@ -82,7 +82,7 @@ pub trait Filter: Send + Sync + std::fmt::Debug {
 // PassthroughFilter
 // ══════════════════════════════════════════════════════════════════════════════
 
-/// 透传过滤器——不修改任何采样数据。
+/// 透传过滤器，不修改任何采样数据。
 #[derive(Debug, Clone, Copy)]
 pub struct PassthroughFilter;
 

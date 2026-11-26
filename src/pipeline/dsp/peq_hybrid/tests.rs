@@ -834,7 +834,7 @@ fn sine_waveform_preserved_per_band_blocks_cascaded() {
     );
 }
 
-/// 复用回归：旧流（大音量）跑完后 reset()，再喂新流（小音量）——
+/// 复用回归：旧流（大音量）跑完后 reset()，再喂新流（小音量），
 /// 输出必须与全新链一致，前段不得混入旧流尾巴（复用缓存电流声根因）。
 #[test]
 fn reset_clears_stale_fir_tail_before_reuse() {
@@ -915,7 +915,7 @@ fn reset_clears_stale_fir_tail_before_reuse() {
     }
 }
 
-/// 纯 FIR 配置遇真实静音空隙（>1.3ms 零输入）：不得触发静音门控淡入——
+/// 纯 FIR 配置遇真实静音空隙（>1.3ms 零输入）时跳过静音门控淡入，
 /// 恢复帧必须立即出声（h[0] 主导），否则音乐空隙处反复静音/淡入 = 电流感。
 #[test]
 fn fir_only_skips_silence_gate_on_gaps() {

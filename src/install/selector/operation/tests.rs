@@ -48,7 +48,7 @@ fn read_slot_value_parses_eapo_reg_sz_guid() {
 
 /// EAPO 互斥保留语义：SfxEfx 不动 MFX、SfxMfx 不动 EFX、LfxGfx 全删。
 ///
-/// 用纯逻辑验证——遍历 ApoSlot::ALL 计算「应删除」集合（不碰注册表），
+/// 用纯逻辑验证：遍历 ApoSlot::ALL 计算「应删除」集合（不碰注册表），
 /// 与实例实现的 keep 判定保持一致。
 #[test]
 fn delete_other_mode_slots_keep_semantics() {
@@ -71,7 +71,7 @@ fn delete_other_mode_slots_keep_semantics() {
             if is_target {
                 assert!(!keep, "{mode:?} target slot should not be in keep set");
             }
-            // 只需验证「应删集合」不含 pre/post——具体保留逻辑由实例行为验证。
+            // 只需验证「应删集合」不含 pre/post，具体保留逻辑由实例行为验证。
         }
     }
     // 显式断言关键保留：SfxEfx 保留 MFX、SfxMfx 保留 EFX。
@@ -117,7 +117,7 @@ fn transaction_rollback_deletes_recorded_key() {
 
     // 回归（审查 #7/#8）：未 commit 的事务 Drop 必须真实删除记录的键。
     // 旧实现“打开后传完整路径给 delete_sub_key”是静默空操作，安装中途失败
-    // 时 FxProperties/信息区永久残留。用 HKCU 测试键验证（无需管理员）。
+    // 时 FxProperties/信息区永久残留。用 HKCU 测试键验证（普通权限即可）。
     const TEST_ROOT: &str = r"SOFTWARE\VxAPO_Test_Tx_Rollback";
     let _ = crate::sys::registry::delete_tree(HKEY_CURRENT_USER, TEST_ROOT);
 

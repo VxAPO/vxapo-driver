@@ -1,4 +1,4 @@
-//! install/device/info.rs — 设备组合查询层（规范 5.4）
+//! install/device/info.rs — 设备组合查询层
 //!
 //! 组合 `endpoint`、`slots`、`format` 三个子模块，提供高层查询接口。
 //! 只读，不修改系统状态。
@@ -26,7 +26,7 @@ const PKEY_AUDIOENGINE_DEVICE_FORMAT: &str = "{f19f064d-082c-4e27-bc73-6882a1bb8
 
 /// PKEY_AudioEndpoint_PhysicalSpeakers：通道掩码兜底值（EXTENSIBLE 掩码为 0 时用）。
 ///
-/// 注意不是同 GUID 的 `,0`——那个值是 **FormFactor**（实机取值 1=Speakers / 3=Headphones /
+/// 注意不是同 GUID 的 `,0`，那个值是 **FormFactor**（实机取值 1=Speakers / 3=Headphones /
 /// 4=Microphone / 9=HDMI / 10=LineLevel），当掩码用会得到 1/3/4 这类假掩码。
 const PKEY_AUDIOENDPOINT_PHYSICAL_SPEAKERS: &str = "{1da5d803-d492-4edd-8c23-e0c0ffee7f0e},3";
 
@@ -262,7 +262,7 @@ const PKEY_DEVICE_INSTANCE_ID: &str = "{b3f8fa53-0004-438e-9003-51a46e139bfc},2"
 ///
 /// # 返回
 ///
-/// `InstallMode`（LfxGfx / SfxMfx / SfxEfx）——CLI `--mode` 缺省时用此结果；
+/// `InstallMode`（LfxGfx / SfxMfx / SfxEfx），CLI `--mode` 缺省时用此结果；
 /// APP 自动安装同样调用。
 pub fn detect_mode_for_device(endpoint_key: &RegKey) -> InstallMode {
     let is_win81 = is_windows_version_at_least(6, 3, 9600).unwrap_or(false);
@@ -316,7 +316,7 @@ fn is_vxapo_slot(slots: &[SlotValue; 5], slot: ApoSlot) -> bool {
 ///
 /// 只认 **VxAPO 的 CLSID**：PreMix=CLSID_VXAPO_PRE_MIX 且 PostMix=CLSID_VXAPO_POST_MIX
 /// 才算该模式已安装。EAPO/系统 APO 占槽不算 VxAPO 安装（实证：EDIFIER 的
-/// SFX 被 EAPO PreMix 占、EFX 被 EAPO PostMix 占、MFX 被系统占——旧实现按「任意 GUID 占槽」
+/// SFX 被 EAPO PreMix 占、EFX 被 EAPO PostMix 占、MFX 被系统占。按「任意 GUID 占槽」判定
 /// 误判 SfxMfx；改为 VxAPO CLSID 判定后落默认 SfxEfx，正确表示「未安装 VxAPO」）。
 fn detect_install_mode(slots: &[SlotValue; 5]) -> InstallMode {
     let lfx = slots[ApoSlot::Lfx.index() as usize];

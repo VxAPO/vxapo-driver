@@ -1,4 +1,4 @@
-//! sys/com/prelude.rs — COM 基础类型重导出 + HRESULT 常量（规范 3.1）
+//! sys/com/prelude.rs — COM 基础类型重导出 + HRESULT 常量
 //!
 //! 职责：重导出 `windows-rs` 的 COM 基础类型与 HRESULT 常量。
 //!
@@ -55,7 +55,7 @@ pub use windows::Win32::System::Com::{
 /// GUID → 字符串（标准 `{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}` 格式，带花括号）。
 pub use windows::Win32::System::Com::StringFromGUID2;
 
-// ── HRESULT 常量（规范 3.1） ──
+// ── HRESULT 常量 ──
 
 /// 操作成功。
 pub const S_OK: HRESULT = HRESULT(0);
@@ -90,7 +90,7 @@ pub const CLASS_E_NOAGGREGATION: HRESULT = HRESULT(0x8004_0110u32 as i32);
 /// `DllRegisterServer` 自注册失败（windows crate 未导出，本地补充）。
 pub const SELFREG_E_CLASS: HRESULT = HRESULT(0x8004_0201u32 as i32);
 
-// ── APO 专用 HRESULT 错误码（规范 3.3.7；定义在 sys/consts.rs，单一来源）──
+// ── APO 专用 HRESULT 错误码（定义在 sys/consts.rs，单一来源）──
 pub use crate::sys::consts::{
     APOERR_ALREADY_INITIALIZED, APOERR_ALREADY_UNLOCKED, APOERR_APO_LOCKED, APOERR_BUFFERS_OVERLAP,
     APOERR_FORMAT_NOT_SUPPORTED, APOERR_INVALID_APO_CLSID, APOERR_INVALID_COEFFCOUNT,

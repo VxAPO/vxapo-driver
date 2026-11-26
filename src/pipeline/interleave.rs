@@ -1,4 +1,4 @@
-//! pipeline/interleave.rs — 通道数据搬运（规范 4.4）
+//! pipeline/interleave.rs — 通道数据搬运
 
 /// 交织格式 → 去交织平面缓冲区（分配新 Vec<Vec<f32>>）。非实时路径用。
 #[cfg(test)]
@@ -39,7 +39,7 @@ pub fn interleave_from(input: &[Vec<f32>], output: &mut [f32], channels: usize, 
 /// 去交织平面缓冲区 → 交织格式（零分配），非有限值写 0（链级防线）。
 ///
 /// 在 `is_finite()` 编译为一次整数比较（x86_64），正常路径几乎不命中；
-/// 命中即表示上游 bug 或极端配置——静音优于啸叫。
+/// 命中即表示上游 bug 或极端配置，此时静音优于啸叫。
 pub fn interleave_from_guarded(
     input: &[Vec<f32>],
     output: &mut [f32],

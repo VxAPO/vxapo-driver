@@ -11,11 +11,11 @@
 //!
 //! 实现要点：
 //! - **类型化接口持有**（windows-rs `IAudioProcessingObject` 等）：windows-rs 0.62.2
-//!   为三个接口提供 safe 调用方法，无需裸 vtable 手动索引
-//! - **子 APO GUID 来源** = 端点 GUID → `HKLM\SOFTWARE\VxAPO\Child APOs\{deviceGuid}\{PreMixChild|PostMixChild}`
+//!   为三个接口提供 safe 调用方法，避开裸 vtable 手动索引
+//! - **子 APO GUID 来源**：端点 GUID 对应 `HKLM\SOFTWARE\VxAPO\Child APOs\{deviceGuid}\{PreMixChild}`
 //!   （独立安装信息区，路径隔离；`install/device/slots` 提供读取）
 //! - **格式协商参数（执行端建议采纳）**：`is_input/output_format_supported` 输入参数
-//!   `Option<&IAudioMediaType>`（p_opposite 可 None=无对端；p_requested 由父转发非空）——
+//!   `Option<&IAudioMediaType>`（p_opposite 可 None=无对端；p_requested 由父转发非空），
 //!   可空借用语义用安全引用表达，与 windows-rs `#[interface]` 可空接口参数风格一致；
 //!   输出 `pp_supported: *mut *mut` 为 COM 输出必须保留裸指针（方法仍 unsafe）
 //! - **委托失败降级**：Initialize/LockForProcess/UnlockForProcess 失败不阻塞父
@@ -55,10 +55,10 @@ pub struct ChildApo {
 }
 
 // SAFETY: 接口引用在 ChildApo 生命周期内有效（cast 已 AddRef，Drop 自动 Release）。
-// ApoObject 含 ChildApo 且 unsafe impl Send/Sync——COM 接口引用跨线程合法
+// ApoObject 含 ChildApo 且 unsafe impl Send/Sync：COM 接口引用跨线程合法
 // （Windows 音频引擎保证 APO 方法的线程亲和）。
 unsafe impl Send for ChildApo {}
-// SAFETY: 与 Send 同理——本类型只持有 COM 接口引用与不可变配置，&self 方法都转发到
+// SAFETY: 与 Send 同理。本类型只持有 COM 接口引用与不可变配置，&self 方法都转发到
 // 子 APO 自身的 COM 调用（由 COM 引用计数与引擎的方法亲和性保证线程安全）。
 unsafe impl Sync for ChildApo {}
 
@@ -109,7 +109,7 @@ impl ChildApo {
 
     /// 获取子 APO 延迟（`GetLatency`，windows-rs 调用方法）。
     ///
-    /// 失败返回 0（保守——延迟未知按无延迟处理，不阻断父流程）。
+    /// 失败返回 0（延迟未知按无延迟处理，保持父流程继续）。
     pub fn get_latency(&self) -> REFERENCE_TIME {
         // windows-rs: GetLatency() -> Result<i64>（i64 = REFERENCE_TIME）。
         // SAFETY: self.iapo 是本结构持有的有效 COM 接口引用（引用计数保证调用期存活），
@@ -123,7 +123,7 @@ impl ChildApo {
     /// 用于 Unlock 失败后的重置防御（下次 Lock 前调用）。
     pub fn reset(&self) -> HRESULT {
         // windows-rs: Reset() -> Result<()>。
-        // SAFETY: 同上——self.iapo 有效，Reset 无参数无出参。
+        // SAFETY: self.iapo 是有效的 COM 接口引用，Reset 无参数无出参。
         unsafe { self.iapo.Reset() }
             .map(|_| S_OK)
             .unwrap_or_else(|e| e.into())
@@ -184,7 +184,7 @@ impl ChildApo {
     ///
     /// - `p_opposite`：对端格式，可能为 None（无对端）
     /// - `p_requested`：请求格式，由父接口转发（非空）
-    /// - `pp_supported`：COM 输出——调用方分配、子 APO 写入支持格式接口指针（调用方负责 Release）
+    /// - `pp_supported`：COM 输出，调用方分配、子 APO 写入支持格式接口指针（调用方负责 Release）
     ///
     /// # Safety
     ///
@@ -257,7 +257,7 @@ impl ChildApo {
                 // （调用方负责最终 Release）。
                 let leaked = std::mem::ManuallyDrop::new(supported);
                 // SAFETY: pp_supported 由调用方保证非空可写（resolve_supported 已检查）；
-                // ManuallyDrop 表示该接口引用的所有权移交调用方，不再由本处释放。
+                // ManuallyDrop 表示该接口引用的所有权移交调用方，本处不释放。
                 unsafe { *pp_supported = Interface::as_raw(&*leaked) as *mut _ };
                 S_OK
             }
@@ -287,11 +287,11 @@ impl ChildApo {
     /// 子 APO 计算输出帧数（`CalcOutputFrames`）。
     #[allow(dead_code)] // 死簇：仅被已死的调用链引用，删除需整链评估
     pub fn calc_output_frames(&self, input_frames: u32) -> u32 {
-        // SAFETY: 同上——self.iapo_rt 有效，纯数值入参/返回值。
+        // SAFETY: self.iapo_rt 是有效的 COM 接口引用，入参与返回值都是纯数值。
         unsafe { self.iapo_rt.CalcOutputFrames(input_frames) }
     }
 
-    /// 子 APO 实时处理（`APOProcess`，主规范 18.1 A3 前置每帧一次）。
+    /// 子 APO 实时处理（`APOProcess`，每帧调用一次）。
     ///
     /// childRT->APOProcess **先跑**（作用于输入缓冲）→ 父 VxAPO 双链处理其输出；
     /// 无 child 时跳过（纯 VxAPO 处理）。
@@ -343,7 +343,7 @@ impl ChildApo {
                 num_input as usize,
             )
         };
-        // SAFETY: 同输入侧——非空/非零已检查，指针数组长度与 num_output 一致。
+        // SAFETY: 同输入侧。非空/非零已检查，指针数组长度与 num_output 一致。
         let outputs = unsafe {
             std::slice::from_raw_parts(
                 pp_outputs as *const *const APO_CONNECTION_DESCRIPTOR,
@@ -358,7 +358,7 @@ impl ChildApo {
 
     /// 解锁子 APO（`UnlockForProcess`）。
     ///
-    /// 失败**不阻塞父**解锁（object 7.1.10 容错语义——UnlockForProcess 无重试语义，
+    /// 失败**不阻塞父**解锁（UnlockForProcess 无重试语义，
     /// 子 APO 可能已部分解锁，父继续自身流程 + 日志；child 标记需重置，下次 Lock 前 reset）。
     pub fn unlock_for_process(&self) -> HRESULT {
         // SAFETY: self.iapo_cfg 有效；UnlockForProcess 无参数无出参。
@@ -373,10 +373,10 @@ impl ChildApo {
 // ══════════════════════════════════════════════════════════════════════════════
 
 // ChildApo 类型化接口方案下**无法安全构造 null 接口做防御性测试**：
-// windows-rs 接口 Drop 会对接口引用调用 IUnknown::Release——null 引用（裸指针时代的
+// windows-rs 接口 Drop 会对接口引用调用 IUnknown::Release。null 引用（裸指针时代的
 // release_raw 有判空，类型化方案无）会解引用 vtable → STATUS_STACK_BUFFER_OVERRUN 崩溃。
 // 故删除全部「null 接口防御性检查」测试（原 7 个），避免测试进程 abort。
 //
-// ChildApo::create / 委托链测试需真实 COM + 已注册 APO，无法单元测试——
+// ChildApo::create / 委托链测试需真实 COM + 已注册 APO，跳过单元测试，
 // 留 CLI 端到端验证（与 听感验证同理）。
 // 正确的纯逻辑测试见 install/device/slots.rs（childApo GUID 解析 + 全量判定）。

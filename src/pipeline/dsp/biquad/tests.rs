@@ -148,7 +148,7 @@ fn allpass_coeffs_valid() {
 
 #[test]
 fn extreme_gain_clamps_and_stays_finite() {
-    // +1000 dB → clamp 到 +48 dB：系数必须有限且稳定（不再溢出/贴单位圆）。
+    // +1000 dB → clamp 到 +48 dB：系数必须有限且稳定（保持在单位圆内）。
     let c = compute_coeffs(BiquadType::Peaking, 1000.0, 1000.0, 1.0, 48000);
     assert!(c.is_valid());
     assert!(is_stable_biquad(c.a1, c.a2));

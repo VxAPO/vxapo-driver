@@ -47,7 +47,7 @@ static MODULE_HANDLE: AtomicPtr<std::ffi::c_void> = AtomicPtr::new(std::ptr::nul
 // ══════════════════════════════════════════════════════════════════════════════
 // DllMain
 //
-// 极简实现——仅保存模块句柄，始终返回 TRUE。
+// 极简实现：仅保存模块句柄，始终返回 TRUE。
 //
 // 禁止在 DllMain（DLL_PROCESS_ATTACH）中：
 // - 初始化 COM（CoInitializeEx）
@@ -85,11 +85,11 @@ pub unsafe extern "system" fn DllMain(
             MODULE_HANDLE.store(h_module.0, std::sync::atomic::Ordering::SeqCst);
         }
         DLL_PROCESS_DETACH => {
-            // 清理：当前无需特殊清理。
+            // 清理：当前保持空实现。
             // 未来 telemetry/ 的日志刷新在此处执行。
         }
         DLL_THREAD_ATTACH | DLL_THREAD_DETACH => {
-            // 忽略——APO 不关心线程创建/销毁。
+            // 忽略：APO 不关心线程创建/销毁。
         }
         _ => {}
     }
@@ -101,7 +101,7 @@ pub unsafe extern "system" fn DllMain(
 // DllGetClassObject
 //
 // 只接受 PreMix / PostMix 两个 CLSID，其余返回 CLASS_E_CLASSNOTAVAILABLE。
-// 使用 `#[implement]` 自动管理 COM 生命周期，无需 `Box` 泄漏。
+// 使用 `#[implement]` 自动管理 COM 生命周期，省去 `Box` 泄漏。
 // ══════════════════════════════════════════════════════════════════════════════
 
 /// 创建指定 CLSID 的 ClassFactory。
@@ -168,7 +168,7 @@ pub unsafe extern "system" fn DllGetClassObject(
     // QI 失败时 ref_count 1 → 0，对象自动释放
 
     if hr.is_err() {
-        // SAFETY: 同入口处——ppv 可写；QI 失败按 COM 惯例把出参置 null。
+        // SAFETY: ppv 由调用方保证可写；QI 失败按 COM 惯例把出参置 null。
         unsafe { *ppv = std::ptr::null_mut() };
     }
 
@@ -208,7 +208,7 @@ const AE_INTERFACE0: &str = "{FD7F2B29-24D0-4B5C-B177-592C39F9CA10}"; // IAudioP
 // DllRegisterServer
 //
 // 职责边界（澄清）：regsvr32 无设备参数，只做全局 COM 类注册
-// （不触碰 MMDevices / FxProperties——设备绑定属 install_endpoint）。
+// （不触碰 MMDevices / FxProperties，设备绑定属 install_endpoint）。
 // 注册顺序：PostMix → PreMix。任一步失败 → 逆序回滚已注册条目 → SELFREG_E_CLASS。
 // ══════════════════════════════════════════════════════════════════════════════
 
@@ -231,7 +231,7 @@ pub extern "system" fn DllRegisterServer() -> HRESULT {
 /// 以显式 DLL 路径注册 APO COM 类（CLI 宿主进程调用）。
 ///
 /// 新开发者拿到 CLI + driver 二进制后直接 `install`，其机器上**没有注册表绑定**
-/// （未跑过 regsvr32）——CLI 必须在写槽位前自动注册，否则 verify（CoCreateInstance）
+/// （未跑过 regsvr32），CLI 必须在写槽位前自动注册，否则 verify（CoCreateInstance）
 /// 报 0x80040154。本函数接收显式路径（DLL 定位由调用方决定，exe 同级约定），
 /// 不依赖 `MODULE_HANDLE`（该静态仅 DLL 被加载进进程时有值；CLI 静态链接 rlib 无 DLL DllMain）。
 pub fn register_apo_with_path(dll_path: &str) -> HRESULT {
@@ -308,7 +308,7 @@ fn get_dll_path() -> Option<String> {
 ///
 /// **CLSID 父键(Default) 友好名（对齐 EAPO）**：EAPO 的 CLSID 注册树
 /// 在父键有(Default)="EqualizerAPO Pre-Mix Class"；VxAPO 之前只写 InprocServer32
-/// 缺父键默认值——音频引擎按 CLSID 父键辨识 APO，补写 `entry.friendly_name`。
+/// 缺父键默认值。音频引擎按 CLSID 父键辨识 APO，故补写 `entry.friendly_name`。
 fn register_com_class(
     entry: &vx_reg_props::ClsidEntry,
     dll_path: &str,
@@ -380,7 +380,7 @@ mod tests {
 
     /// 本模块测试读写**进程级**全局计数（`inst_count` / `factory` 锁计数），
     /// 且各自先 `reset_for_test()` 再断言精确值。锁必须与 `object/factory.rs` 的
-    /// 测试模块**共用同一把**——否则跨模块并行时仍会互相清零（见
+    /// 测试模块**共用同一把**，否则跨模块并行时仍会互相清零（见
     /// `object/ref_count.rs::GLOBAL_STATE_LOCK` 的说明）。
     use crate::object::ref_count::serial_lock;
 
@@ -474,7 +474,7 @@ mod tests {
         let iid = IUnknown::IID;
         let mut ppv: *mut c_void = std::ptr::null_mut();
 
-        // SAFETY: 导出函数调用——clsid/iid 为本地存活 GUID，ppv 为本地出参；
+        // SAFETY: clsid/iid 为本地存活 GUID，ppv 为本地出参；
         // 参数均满足 DllGetClassObject 的契约（非空且对齐）。
         let hr = unsafe {
             DllGetClassObject(
@@ -503,7 +503,7 @@ mod tests {
         let iid = IUnknown::IID;
         let mut ppv: *mut c_void = std::ptr::null_mut();
 
-        // SAFETY: 同上——本地存活的 clsid/iid 与本地出参 ppv，契约满足。
+        // SAFETY: clsid/iid 与出参 ppv 均为本作用域的本地变量，生命周期覆盖调用。
         let hr = unsafe {
             DllGetClassObject(
                 &clsid as *const GUID,
@@ -516,7 +516,7 @@ mod tests {
         assert!(!ppv.is_null());
 
         // 通过 vtable 调用 Release 释放
-        // SAFETY: 同上——ppv 为成功返回的接口指针，持有 +1 引用，此处释放。
+        // SAFETY: ppv 是成功返回的接口指针，持有 +1 引用，此处释放恰好抵消该引用。
         unsafe {
             release_com_ptr(ppv);
         }
@@ -544,7 +544,7 @@ mod tests {
 
     #[test]
     fn get_class_object_null_pointers() {
-        // SAFETY: 本用例专门验证空指针入参——DllGetClassObject 在入口先做 null 检查
+        // SAFETY: 本用例专门验证空指针入参。DllGetClassObject 在入口先做 null 检查
         // 并返回 E_POINTER，不会解引用传入的空指针。
         let hr =
             unsafe { DllGetClassObject(std::ptr::null(), std::ptr::null(), std::ptr::null_mut()) };
@@ -565,7 +565,7 @@ mod tests {
     #[test]
     fn dll_main_detach_returns_true() {
         // DLL_PROCESS_DETACH = 0
-        // SAFETY: 同上——默认 HMODULE + null 保留参数，实现不访问它们。
+        // SAFETY: 默认 HMODULE 与 null 保留参数，DllMain 实现在该分支不访问它们。
         let result = unsafe { DllMain(HMODULE::default(), 0, std::ptr::null_mut()) };
         assert!(result.as_bool());
     }
@@ -573,7 +573,7 @@ mod tests {
     #[test]
     fn dll_main_unknown_reason() {
         // 未定义的 reason 值也始终返回 TRUE
-        // SAFETY: 同上——未定义 reason 同样只走返回值分支，不解引用任何指针。
+        // SAFETY: 未定义的 reason 走返回值分支，实现不解引用任何指针。
         let result = unsafe { DllMain(HMODULE::default(), 999, std::ptr::null_mut()) };
         assert!(result.as_bool());
     }

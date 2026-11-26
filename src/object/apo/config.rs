@@ -1,8 +1,8 @@
 //! object/apo/config.rs — per-device 配置路径解析与运行期诊断输出
 //!
 //! 职责：从 APOInitSystemEffects 提取端点 GUID、解析 per-device config 路径、
-//! 输出运行期诊断日志（diag.log）。不包含 COM 接口方法；热重载编排与 RT 转储
-//! 分别在 reload.rs / rtdump.rs，实现经本模块 re-export 保持调用路径不变。
+//! 输出运行期诊断日志（diag.log）。仅含字段与访问器；热重载编排与 RT 转储
+//! 分别在 reload.rs / rtdump.rs，经本模块 re-export 对外提供。
 
 use std::sync::Mutex;
 use std::time::SystemTime;
@@ -18,14 +18,14 @@ pub(crate) const DEFAULT_CONFIG_PATH: &str = r"C:\ProgramData\VxAPO\config.toml"
 /// per-device 配置根目录（每设备一个 `{GUID}` 子目录）。
 pub(crate) const CONFIG_ROOT: &str = r"C:\ProgramData\VxAPO";
 
-/// 单实例共用子目录名（无设备 GUID 兜底，object 7.1.8）。
+/// 单实例共用子目录名（无设备 GUID 兜底）。
 pub(crate) const DEFAULT_DEVICE_DIR: &str = "_default";
 
-/// 从 APOInitSystemEffects 提取端点 GUID（object 7.1.8）。
+/// 从 APOInitSystemEffects 提取端点 GUID。
 ///
-/// EAPO 源码（EqualizerAPO.cpp:126）从 `pAPOEndpointProperties` 取端点属性存储；
+/// EAPO 从 `pAPOEndpointProperties` 取端点属性存储；
 /// windows-rs 0.62.2 的 APOInitSystemEffects 同时有 pAPOEndpointProperties 和
-/// pAPOSystemEffectsProperties 两个字段——端点 GUID 在 Endpoint 那个里面。
+/// pAPOSystemEffectsProperties 两个字段，端点 GUID 在 Endpoint 那个里面。
 /// 先用 pAPOEndpointProperties，缺失时回退 pAPOSystemEffectsProperties。
 pub(crate) fn extract_endpoint_guid(init: &APOInitSystemEffects) -> Option<GUID> {
     let props = init
@@ -67,7 +67,7 @@ pub(crate) fn extract_endpoint_guid(init: &APOInitSystemEffects) -> Option<GUID>
     }
 }
 
-/// 确定 per-device 配置路径（object 7.1.8）：
+/// 确定 per-device 配置路径：
 /// `C:\ProgramData\VxAPO\{GUID}\config.toml`；无 GUID / 解析失败 → `_default` 兜底。
 /// 目录自动创建；config.toml 缺失时写默认 passthrough（空配置 → 链为空即 passthrough）。
 pub(crate) fn resolve_config_path(init: Option<&APOInitSystemEffects>) -> String {

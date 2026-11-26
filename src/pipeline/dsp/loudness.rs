@@ -86,7 +86,7 @@ impl Filter for LoudnessFilter {
 
         let diff = self.phon - self.reference_phon;
         if diff.abs() < 0.1 {
-            // 参考级别：不需要调整
+            // 参考级别：保持原样
             return None;
         }
 

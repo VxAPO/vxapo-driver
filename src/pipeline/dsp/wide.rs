@@ -26,13 +26,13 @@ use crate::pipeline::dsp::fir::PartitionedFir;
 
 #[derive(Debug, Clone, Copy)]
 pub struct WideParams {
-    /// 高频补偿（0..1）：**不再提升高频**，改按此值压低频——补偿越高低频减越多，
-    /// 相对高频感由此而来（不增加能量，因此不需要限幅）。
+    /// 高频补偿（0..1）：按此值压低频，补偿越高低频减越多，
+    /// 相对高频感由此而来（总能量不增，因此省去限幅）。
     pub gain: f32,
     /// 空气吸收（0..1，中声道按物理曲线渐进吸收高频，把中置人声推远）。
     pub air: f32,
     /// 侧向时间差（Side ITD，0..1，默认 0.6）：侧通道 1.5kHz 以上时间差
-    /// 去相关的干湿比——0 = 完全不动相位，1 = 全额 +5/+7 采样时间差。
+    /// 去相关的干湿比：0 = 完全不动相位，1 = 全额 +5/+7 采样时间差。
     pub side_itd: f32,
     /// M/S 分频点（Hz，100..1000，默认 200；以下低频保持原样）。
     pub crossover_hz: f32,
@@ -70,11 +70,11 @@ const LOW_SHELF_Q: f32 = 0.707;
 /// 低频降低的最大深度（dB，Gain=1 时），也是参数 `low_shelf_depth_db` 的默认值。
 ///
 /// 注意：0.707 低架在 200Hz 的过渡带会延伸到约 500Hz。因此它**只作用于干声
-/// 低通支路**，绝不单独衰减侧通道——单动侧低频会破坏低频立体声像。
+/// 低通支路**，单独衰减侧通道会破坏低频立体声像。
 const LOW_SHELF_DEPTH_DB: f32 = 6.0;
 /// 侧向去相关的最大时间差（秒）。按**时间**折算，换采样率时时间量恒定
 /// （旧值 5 / 7 采样只在 48k 成立）。取值依据：人类 ITD 可辨阈约 0.02 ms
-/// （宽带），Haas 回声区 1 ms 以上——0.10 / 0.15 ms（Δτ = 0.05 ms）落在
+/// （宽带），Haas 回声区 1 ms 以上。0.10 / 0.15 ms（Δτ = 0.05 ms）落在
 /// 「听得见但不成回声」的区间中段；Δτ 决定侧内容第一处抵消 ≈ 1/(2Δτ) ≈ 10 kHz。
 const ITD_TIME_L_SECS: f32 = 0.000_10;
 const ITD_TIME_R_SECS: f32 = 0.000_15;
@@ -117,7 +117,7 @@ fn output_soft_clip(x: f32) -> f32 {
 
 /// 空气吸收级联（按物理曲线的极高频渐进衰减）：
 /// 高频架（RBJ HighShelf，Q=0.707，4k~5.5k）微调极高频泛音，
-/// 之后接**二阶 Bessel 低通**（10k~16k）——Bessel 群延迟最平坦、
+/// 之后接**二阶 Bessel 低通**（10k~16k）：Bessel 群延迟最平坦、
 /// 相位失真最小，12dB/oct 更接近 f² 物理曲线，只削极高频不碰中频。
 #[derive(Debug, Clone)]
 struct AirAbsorption {
@@ -446,7 +446,7 @@ fn kaiser_i0(x: f32) -> f32 {
 }
 
 /// 设计线性相位低通 FIR（理想低通 × Kaiser 窗，DC 增益归一）。
-/// Kaiser（β=6.2）比原 Hamming 停带更深、过渡带更窄——高采样率下
+/// Kaiser（β=6.2）比 Hamming 停带更深、过渡带更窄，高采样率下
 /// 同样抽头数的 200Hz 分频质量显著更好。
 fn design_lowpass_ir(fc_hz: f32, sample_rate: u32, n: usize) -> Vec<f32> {
     let sr = sample_rate.max(1) as f32;
@@ -627,7 +627,7 @@ impl Filter for WideFilter {
         None
     }
 
-    // 逐帧同时读写 samples[l] / samples[r] 两条通道缓冲：索引循环无需
+    // 逐帧同时读写 samples[l] / samples[r] 两条通道缓冲：索引循环省去
     // split_at_mut 索引重映射，与算法公式逐帧对应。
     #[allow(clippy::needless_range_loop)]
     fn process(&mut self, samples: &mut [Vec<f32>], frame_count: usize) {
@@ -688,7 +688,7 @@ impl Filter for WideFilter {
             let _ = gr;
             let (side_low, side_top) = self.side_fir.split_channel(0, side_h);
             // 强度旋钮 = 高通段的**分数延迟长度**（0 = 不动相位）。
-            // 纯延迟不改变幅度，因此不存在干湿相加的带内抵消（α≈0.5 不再塌陷），
+            // 纯延迟不改变幅度，因此没有干湿相加的带内抵消（α≈0.5 保持稳定），
             // α=0 时逐样本等于 side_h 延迟 D2，与已对齐的中置参照同基准。
             self.itd_l.set_amount(alpha);
             self.itd_r.set_amount(alpha);
@@ -699,7 +699,7 @@ impl Filter for WideFilter {
             // mid 走空气吸收（物理距离曲线）；不做静态负增益。
             let out_mid_h = self.air.next(mid_h);
 
-            // 原始增量 → 一阶高通安全锁（截止 = 分频点）。不再过 tanh：
+            // 原始增量 → 一阶高通安全锁（截止 = 分频点）。链路跳过 tanh：
             // 侧高频不提升、低频又让出余量，链路本身不推电平。
             let delta_l = out_mid_h + out_side_l - hl;
             let delta_r = out_mid_h - out_side_r - hr;
@@ -712,7 +712,7 @@ impl Filter for WideFilter {
             self.dl_prev_l = delta_limited_l;
             self.dl_prev_r = delta_limited_r;
             // 低频降低：低架加在**重建后的干声和**（低通 + 高通）上，而不是只加
-            // 低通支路。只加低通会让线性相位分频的两路不再对称，原本相互抵消的
+            // 低通支路。只加低通会让线性相位分频的两路失去对称，相互抵消的
             // 前后振铃会露出来（听感发虚、发毛）；加在重建和上两路同步缩放，
             // 抵消关系保持，低频照样下降、侧通道也不被单独动。
             let dry_l = self.align_dry_l.process(p_ll + p_hl);

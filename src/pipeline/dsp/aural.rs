@@ -9,7 +9,7 @@
 //!
 //! config 语法（EAPO 风格）：
 //! `AuralEnhancer: TuneHz 1760 Drive 1.77 Odd 1.5 Even 0.0 Wet 1.0 Dry 0.0`
-//! （以上为原端命令示例；当前默认 Odd 1 / Even 0.2——Odd 1.5 是量程上限，
+//! （以上为原端命令示例；默认 Odd 1 / Even 0.2，其中 Odd 1.5 是量程上限，
 //! 作为默认值谐波过量、听感发毛）
 
 use crate::pipeline::dsp::filter::Filter;

@@ -39,9 +39,9 @@ use crate::sys::com::prelude::{E_FAIL, HRESULT};
 /// 等最坏链延迟组合（引擎按 `CalcInputFrames` 可能多给帧的安全余量）。
 const MAX_APO_LATENCY_SAMPLES: usize = 8192;
 
-/// `Reset`：正常重置——重置滤波器状态与过渡，保留配置链。
+/// `Reset`：正常重置，重置滤波器状态与过渡，保留配置链。
 ///
-/// 旧实现把 `current_chain` 换成空链——引擎在设备切换/流停止时可能先 `Reset`
+/// `current_chain` 保持原链：引擎在设备切换/流停止时可能先 `Reset`
 /// 再继续排空最后一段音频：最后一段突然失去 EQ（负增益配置下原始信号变响），
 /// 表现为 M16+ 切换走时“嗡”一声；若 `Reset` 后引擎继续 `APOProcess`，
 /// 链与临时缓冲被清空还会导致直通突变/无声。
@@ -99,7 +99,7 @@ pub(crate) fn get_input_channel_count(apo: &ApoObject_Impl) -> Result<u32> {
 
 /// `APOProcess` 壳：状态 + 指针校验，catch_unwind 包裹处理主体。
 ///
-/// 参数校验在壳外（状态 + 指针）：panic 兜底路径依赖合法的 `pp_outputs`——
+/// 参数校验在壳外（状态 + 指针）：panic 兜底路径依赖合法的 `pp_outputs`，
 /// 若非法指针在壳内被 panic 污染，兜底访问会二次访问非法内存（不可救）。
 pub(crate) fn apo_process(
     apo: &ApoObject_Impl,
@@ -111,8 +111,8 @@ pub(crate) fn apo_process(
     // RT 线程入口：硬件 FTZ/DAZ（thread_local 幂等，重复调用零开销）。
     init_audio_thread();
 
-    // RT 上下文守卫（规范 4.7）：本函数即实时线程入口，在此建立 RT 上下文，
-    // 使 `rt_require_non_rt!` / `rt_assert_in_rt!` 在 debug 下能真正生效——
+    // RT 上下文守卫：本函数即实时线程入口，在此建立 RT 上下文，
+    // 使 `rt_require_non_rt!` / `rt_assert_in_rt!` 在 debug 下能真正生效。
     // 任何被 RT 路径间接触达的非 RT 操作（取锁、分配、I/O）都会当场 panic，
     // 而不是留到实机上表现为爆音或死锁。release 下为空操作、零开销。
     let _rt = RtGuard::new();
@@ -124,11 +124,11 @@ pub(crate) fn apo_process(
         return;
     }
 
-    // ：catch_unwind 入口包裹——debug（panic="unwind"）测试态
+    // catch_unwind 入口包裹：debug（panic="unwind"）测试态
     // 防御路径，验证「即便 panic 也不跨 FFI 传播」；release（panic="abort"）下
     // catch_unwind 为编译移除的空操作（主规范十五），panic 即确定性 abort。
     // AssertUnwindSafe：闭包持有裸指针（FFI 参数），跨包装需显式断言
-    // （catch_unwind 仅需闭包内不产生未定义行为——panic 后兜底不再触碰输入指针）。
+    // （catch_unwind 仅需闭包内不产生未定义行为，panic 后兜底回避输入指针）。
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         apo.apo_process_inner(num_input, pp_inputs, num_output, pp_outputs)
     }));
@@ -140,7 +140,7 @@ pub(crate) fn apo_process(
 
 /// `CalcInputFrames`：panic 保守值 = output_frames（不多不少、不二次 load）。
 ///
-/// 实现注（object 7.1.12）：panic 分支不 load latency_frames_atomic（避免二次
+/// 实现注：panic 分支不 load latency_frames_atomic（避免二次
 /// panic）；保守策略以「不 panic + 不越界」为第一约束。
 pub(crate) fn calc_input_frames(apo: &ApoObject_Impl, output_frames: u32) -> u32 {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -160,7 +160,7 @@ pub(crate) fn calc_output_frames(apo: &ApoObject_Impl, input_frames: u32) -> u32
 
 /// `LockForProcess`：状态机 + 双格式协商 + 链组装 + 子 APO 委托 + watcher 启动。
 ///
-/// EAPO 对齐（EqualizerAPO.cpp:308-339）：Lock 需读输入+输出**双格式**，引擎可协商
+/// EAPO 对齐：Lock 需读输入+输出**双格式**，引擎可协商
 /// in≠out（如设备 5.1 输出）；输出通道数/掩码按输出格式（render 场景）。
 pub(crate) fn lock_for_process(
     apo: &ApoObject_Impl,
@@ -187,7 +187,7 @@ pub(crate) fn lock_for_process(
     // SAFETY: pp_inputs / pp_outputs 由引擎按 APO 契约传入（指向 APO_CONNECTION_DESCRIPTOR
     // 的有效指针数组），本函数只借用其内容，不解引用空指针、不移动或不释放描述符。
     let input_descriptor = unsafe { &**pp_inputs };
-    // SAFETY: 同上（输出侧）。两处借用都只在本次 Process 调用内使用。
+    // SAFETY: pp_outputs 由引擎传入有效指针；借用只持续到本次 Process 调用结束。
     let output_descriptor = unsafe { &**pp_outputs };
     let extract_descriptor_format = |desc: &APO_CONNECTION_DESCRIPTOR| -> Result<AudioFormat> {
         match desc.pFormat.as_ref() {
@@ -241,17 +241,17 @@ pub(crate) fn lock_for_process(
     //         （路径来自 Initialize 确定的 per-device config_path）。
     // parse_file_with_spec → (滤波器列表, spec chain) 双返回。
     // active_spec 即本次解析产出的配置指纹（LockForProcess 建立基线）。
-    // PostMix 实例默认直通——Windows 对渲染设备同时挂 SFX(PreMix) + EFX(PostMix)
+    // PostMix 实例默认直通：Windows 对渲染设备同时挂 SFX(PreMix) + EFX(PostMix)
     // 两个 VxAPO 实例，若都加载同一 config 会把用户配置（如 GraphicEQ 卷积）应用两次：
     // 音量异常偏低 + 双倍隐藏延迟/CPU（设备切换后帧协商更易错位）。
-    // PostMix 保留 child APO 委托（前任 EFX APO 仍生效），自身不再处理用户配置。
+    // PostMix 保留 child APO 委托（前任 EFX APO 仍生效），自身只做直通。
     let config_path = apo
         .config_path
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
     let is_postmix = apo.clsid == CLSID_VXAPO_POST_MIX;
-    // Step 3: 复用键先行——key = (config_path, 文件指纹, 采样率, 通道)，不依赖
+    // Step 3: 复用键先行，key = (config_path, 文件指纹, 采样率, 通道)，不依赖
     //         解析结果。同 config/格式直接复用现有链（切歌/新建流卡顿根因：每次
     //         Lock 都重读并解析 config.toml + 文件 I/O）；文件指纹保证配置变更时
     //         键失效、强制重新解析（避免复用旧配置链导致音频错乱）。PostMix 直通。
@@ -284,7 +284,7 @@ pub(crate) fn lock_for_process(
         match parser.parse_file_with_spec(&config_path, &dsp_ctx) {
             Ok(r) => r,
             Err(e) => {
-                // Lock 解析失败降级为 passthrough（有声无 EQ）——
+                // Lock 解析失败降级为 passthrough（有声无 EQ），
                 // 配置缺失/损坏/保存中间态时新流 Lock 若返回错误会直接无声
                 // （实证：config.toml 坏状态期间关闭网页后新网页无声音）。
                 crate::object::apo::config::diag_append(&format!(
@@ -298,7 +298,7 @@ pub(crate) fn lock_for_process(
     let has_filters = !filters.is_empty();
     let build_ms = lock_start.elapsed().as_millis();
 
-    // 诊断（控制线程，一行）：确认每个实例实际读取的配置路径与解析结果——
+    // 诊断（控制线程，一行）：确认每个实例实际读取的配置路径与解析结果，
     // 用于定位“设备与配置目录 GUID 不一致”类问题（APP 写 1bbf5fba、
     // 驱动读 3b1c3cb8 等），以及复用/重解析行为。
     crate::object::apo::config::diag_append(&format!(
@@ -332,7 +332,7 @@ pub(crate) fn lock_for_process(
         chain
     };
 
-    // Step 5: 预分配过渡缓冲区（修订，杜绝 RT 线程过渡首次 resize 扩容——
+    // Step 5: 预分配过渡缓冲区（避免 RT 线程过渡首次 resize 扩容，
     //          EAPO 对齐：按 max_frame_count × max_ch 预分配充足容量）。
     // 缓冲区额外预留 MAX_APO_LATENCY_SAMPLES，因为引擎按
     // CalcInputFrames(output+latency) 提供的帧数可能超过 max_frame_count。
@@ -345,7 +345,7 @@ pub(crate) fn lock_for_process(
     let temp_buffer_new = vec![0.0f32; max_samples];
 
     // deinterleave 空间（channels 个 Vec）。
-    // **必须用 vec![0.0; len]（带长度），不能用 Vec::with_capacity（len=0）**——
+    // **必须用 vec![0.0; len]（带长度）**：Vec::with_capacity 只预留容量、长度为 0，
     // deinterleave_into 按 `output[ch][f]` 写会越界 panic → catch_unwind 捕获 →
     // panic 兜底输出清零 + BUFFER_SILENT → 完全无声（实测根因）。
     let mut temp_buffers: Vec<Vec<f32>> = Vec::with_capacity(max_ch);
@@ -366,7 +366,7 @@ pub(crate) fn lock_for_process(
         } else {
             // 复用链**结构**但清空滤波器运行时状态：旧流的 FIR 延迟线/IIR 状态
             // 若保留，会混进新流开头（实测“自从复用缓存后出现电流/嗡声”）。
-            // Reset 仅清状态（微秒级 memset），不重建链、不重解析配置——
+            // Reset 仅清状态（微秒级 memset），不重建链、不重解析配置，
             // 保留复用本意的性能收益，同时保证新流从干净状态开始。
             inner.current_chain.reset();
         }
@@ -387,7 +387,7 @@ pub(crate) fn lock_for_process(
             inner.rt_dump = None;
         }
         // 启动静音停用（实测：切回开头轻微断续是 Windows 自带行为，
-        // 不需要静音）。保留字段与机制，置 0 即直通。
+        // 静音可省）。保留字段与机制，置 0 即直通。
         inner.startup_fade_total = 0;
         inner.startup_fade_remaining = 0;
     }
@@ -396,7 +396,7 @@ pub(crate) fn lock_for_process(
     apo.latency_samples.store(0, Ordering::SeqCst);
     apo.latency_frames_atomic.store(0, Ordering::SeqCst);
 
-    // Step 6b（object 7.1.9）：子 APO LockForProcess 委托（失败不阻塞父）。
+    // Step 6b：子 APO LockForProcess 委托（失败不阻塞父）。
     // 对齐 EAPO 341-347：childCfg->LockForProcess 结果仅 Trace 不 return。
     if let Some(child) = apo
         .child_apo
@@ -426,14 +426,14 @@ pub(crate) fn lock_for_process(
         log::warn!("LockForProcess: watcher start failed: {e}");
     }
 
-    // 全部成功 → 解除守卫（不再回退状态）。
+    // 全部成功 → 解除守卫（状态已定型）。
     _guard.disarm();
     Ok(())
 }
 
 /// `UnlockForProcess`：状态回退 + 子 APO 委托 + watcher 停止 + 过渡状态清理。
 ///
-/// 子 APO 解锁失败不阻塞父解锁（object 7.1.10 容错语义——UnlockForProcess 无重试语义）。
+/// 子 APO 解锁失败不阻塞父解锁（UnlockForProcess 无重试语义）。
 pub(crate) fn unlock_for_process(apo: &ApoObject_Impl) -> Result<()> {
     let unlock_start = std::time::Instant::now();
 
@@ -441,7 +441,7 @@ pub(crate) fn unlock_for_process(apo: &ApoObject_Impl) -> Result<()> {
         .transition(ApoState::Locked, ApoState::Initialized)
         .map_err(|e| windows::core::Error::from(HRESULT::from(e)))?;
 
-    // （object 7.1.10）：子 APO UnlockForProcess 委托——失败不阻塞父解锁。
+    // 子 APO UnlockForProcess 委托，失败不阻塞父解锁。
     if let Some(child) = apo
         .child_apo
         .lock()
@@ -465,7 +465,7 @@ pub(crate) fn unlock_for_process(apo: &ApoObject_Impl) -> Result<()> {
     inner.transition = None;
     inner.pending_reload = false;
     inner.reloading = false;
-    // 指纹基线保留；：Unlock 不再清除 last_lock_key——
+    // 指纹基线保留：Unlock 不清除 last_lock_key，
     // 同 config 的 Relock 复用现有链（保留状态），避免重协商瞬态。
     inner.startup_fade_total = 0;
     inner.startup_fade_remaining = 0;
@@ -594,14 +594,14 @@ unsafe fn checked_interleaved_slice_mut<'a>(
     if n == 0 {
         return &mut [];
     }
-    // SAFETY: 同上——ptr 为可写引擎缓冲，容量覆盖 n 个 f32。
+    // SAFETY: ptr 由调用方保证指向可写引擎缓冲，容量覆盖 n 个 f32。
     unsafe { std::slice::from_raw_parts_mut(ptr, n) }
 }
 
 impl ApoObject {
     /// APOProcess 实际处理主体。
     ///
-    /// 由 `apo_process` 用 `catch_unwind` 包裹调用——参数校验（状态 + 指针）留在壳外。
+    /// 由 `apo_process` 用 `catch_unwind` 包裹调用，参数校验（状态 + 指针）留在壳外。
     /// 本方法即 前 `APOProcess` 的整体逻辑：双链过渡 + 升余弦混合 + 退役链
     /// + 触发重载 + 正常模式 `process_audio`。
     fn apo_process_inner(
@@ -611,14 +611,14 @@ impl ApoObject {
         num_output: u32,
         pp_outputs: *mut *mut APO_CONNECTION_PROPERTY,
     ) {
-        // RT-safety 契约（规范 4.7）：本函数是实时处理核心，只允许经 RT 入口
+        // RT-safety 契约：本函数是实时处理核心，只允许经 RT 入口
         // `apo_process` 的 RtGuard 建立上下文后被调用。debug 下若不成立即 panic，
         // 把「谁把 RT 核心接错了路径」当场暴露，而不是留到实机表现为爆音/死锁。
         rt_assert_in_rt!("apo_process_inner must run under the RT context guard");
 
-        // （D1）：childRT->APOProcess **前置每帧一次**（object 7.1.11 Step 3）。
+        // D1：childRT->APOProcess **前置每帧一次**。
         // 双链共享同一份 child 输出作输入；child 不在 current/outgoing 任一链内。
-        // 锁 inner **前**调（避免持 inner 锁调 child——child 是独立 COM 对象，无循环依赖）。
+        // 锁 inner **前**调（child 是独立 COM 对象，持 inner 锁调它会形成循环依赖）。
         if let Some(child) = self
             .child_apo
             .lock()
@@ -628,7 +628,7 @@ impl ApoObject {
             // SAFETY: 引擎保证 pp_inputs/pp_outputs 有效（APOProcess 契约）。
             unsafe { child.apo_process(num_input, pp_inputs, num_output, pp_outputs) };
             // CalcInputFrames 是引擎按需调用的 COM 查询（纯读 atomic、无副作用），
-            // RT 路径无需替引擎预调——曾在此每帧调一次，结果被丢弃，纯开销。
+            // RT 路径跳过替引擎预调：此前每帧调一次、结果被丢弃，纯开销。
         }
 
         // 锁被前序 panic 污染时继续使用数据（PoisonError::into_inner），
@@ -639,8 +639,8 @@ impl ApoObject {
 
         // 过渡模式存在 → 双链处理 + 混合。
         if pending || inner.transition.is_some() {
-            // 字段拆借用：各字段独立 &mut，不再“取出占位链再放回”，
-            // 把 RT 零分配从“依赖编译器消除”升级为逻辑保证。
+            // 字段拆借用：各字段独立 &mut，省去“取出占位链再放回”，
+            // RT 零分配由逻辑保证，不依赖编译器消除。
             // MutexGuard 的 Deref 不参与字段拆分，先取 `&mut *inner` 再拆字段。
             let inner_ref = &mut *inner;
             let mut outgoing = inner_ref.outgoing_chain.take();
@@ -659,7 +659,7 @@ impl ApoObject {
             // SAFETY: pp_inputs 为引擎传入的有效指针数组（APO 契约），此处只读 flags。
             let input_silent = unsafe { (&**pp_inputs).u32BufferFlags == BUFFER_SILENT };
             if input_silent {
-                // SAFETY: 同上——引擎保证连接属性在本帧内有效且不被并发修改。
+                // SAFETY: pp_inputs 由引擎传入有效指针，连接属性在本帧内有效且不被并发修改。
                 let ip = unsafe { &**pp_inputs };
                 let frames = (ip.u32ValidFrameCount as usize).min(max_frames);
                 let in_peak = if frames > 0 && in_ch > 0 {
@@ -719,7 +719,7 @@ impl ApoObject {
                 // SAFETY: pp_inputs / pp_outputs 为引擎传入的有效指针数组（APO 契约）；
                 // 输入只读、输出由本 APO 独占写入。
                 let input_prop = unsafe { &**pp_inputs };
-                // SAFETY: 同上（输出侧，独占写）。
+                // SAFETY: pp_outputs 由引擎传入有效指针，输出由本 APO 独占写入。
                 let output_prop = unsafe { &mut **pp_outputs };
                 let frames = (input_prop.u32ValidFrameCount as usize).min(max_frames);
                 // SAFETY: 引擎缓冲按 u32MaxFrameCount × ch 分配；helper 已 clamp 帧数。
@@ -778,10 +778,9 @@ impl ApoObject {
                 }
                 return;
             }
-            // SAFETY: 同上面的 bypass 分支——引擎保证两个连接属性指针有效，
-            // 输入只读、输出独占写。
+            // SAFETY: pp_inputs/pp_outputs 由引擎传入有效指针，输入只读、输出由本 APO 独占写入。
             let input_prop = unsafe { &**pp_inputs };
-            // SAFETY: 同上（输出侧，独占写）。
+            // SAFETY: pp_outputs 由引擎传入有效指针；输出由本 APO 独占写入，可安全取 &mut。
             let output_prop = unsafe { &mut **pp_outputs };
             let frames = (input_prop.u32ValidFrameCount as usize).min(max_frames);
 
@@ -839,7 +838,7 @@ impl ApoObject {
 
             // 混合 → 输出。factor 从 0.0（旧）→ 1.0（新），**逐采样推进**：
             // 过渡长度按采样数计（10ms = 480 采样 @48k），不是按 APOProcess 调用次数。
-            // 风险②：advance() 返回 None（已达上限）时**也必须写输出**——
+            // 风险②：advance() 返回 None（已达上限）时**也必须写输出**，
             // 按 factor=1.0（纯新链）输出，APO 契约要求每帧写出。
             // SAFETY: 输出缓冲按 u32MaxFrameCount × ch 分配；helper 已 clamp 帧数。
             let out_slice = unsafe {
@@ -881,22 +880,22 @@ impl ApoObject {
                 );
             }
 
-            // 当前过渡结束条件：advance 到达上限或过渡原本未激活。
+            // 过渡结束条件：advance 到达上限，或过渡处于未激活状态。
             let finished = transition
                 .as_ref()
                 .is_none_or(|p| p.counter() >= p.length());
             if finished {
-                // 保留长度（容量即长度），仅清零内容——后续过渡帧直接写入，无需 resize。
+                // 保留长度（容量即长度），仅清零内容，后续过渡帧直接写入。
                 tbuf_old.fill(0.0);
                 tbuf_new.fill(0.0);
-                // 旧链移入退役槽（零析构），控制线程锁内统一 drop。
+                // 旧链放入退役槽（零析构），控制线程锁内统一 drop。
                 inner_ref.retired_chain = outgoing;
                 inner_ref.outgoing_chain = None;
                 inner_ref.transition = None;
                 inner_ref.temp_buffers = tbufs;
                 inner_ref.temp_buffer_old = tbuf_old;
                 inner_ref.temp_buffer_new = tbuf_new;
-                // 修正（风险①）：过渡完成帧如需重载，**不**在此置 `reloading=true`——
+                // 修正（风险①）：过渡完成帧如需重载，**不**在此置 `reloading=true`，
                 // `reloading` 表示"正在解析中"（hot_reload 自己会置位），若先置 true 再调
                 // hot_reload，短锁检查 `reloading==true` 会直接返回 → 延迟重载被自己拦截。
                 // 若 hot_reload 正在运行（reloading=true，另一线程在解析），此处保留
@@ -939,7 +938,7 @@ impl ApoObject {
         // SAFETY: 引擎契约保证元素有效；此处借用单个输入连接属性做单流处理。
         let input_one = unsafe { &**pp_inputs };
         let inputs = std::slice::from_ref(input_one);
-        // SAFETY: 同上（输出侧）；输出由本 APO 独占写入，故取 &mut 借用。
+        // SAFETY: pp_outputs 由引擎传入有效指针；输出由本 APO 独占写入，故可取 &mut 借用。
         let output_one = unsafe { &mut **pp_outputs };
         let outputs = std::slice::from_mut(output_one);
         // MutexGuard 的 Deref 不参与字段拆分，先取 `&mut *inner` 再拆字段。
@@ -977,7 +976,7 @@ impl ApoObject {
         // 流启动淡入（静音保持 + 线性淡入，见 LockForProcess）。
         // 引擎在设备切换后可能边加载目标链边开播，首段断续慢速；
         // 淡入把听感变为“加载完再播”。仅 PreMix 实例启用（PostMix 直通）。
-        // SAFETY: 淡入写输出缓冲——输出连接属性由本 APO 独占写入（引擎契约）。
+        // SAFETY: 淡入写输出缓冲。输出连接属性由本 APO 独占写入（引擎契约）。
         let output_one = unsafe { &mut **pp_outputs };
         // SAFETY: 输出缓冲按 u32MaxFrameCount × ch 分配；helper 已 clamp 帧数。
         let out_slice = unsafe {
@@ -1057,13 +1056,13 @@ impl ApoObject {
         self.process_stats
             .error_count
             .fetch_add(1, Ordering::Relaxed);
-        // RT 零分配：log::error! 走 telemetry 定长环形缓冲（object 7.1.11 注）。
+        // RT 零分配：log::error! 走 telemetry 定长环形缓冲。
         log::error!("APOProcess: panic caught — output silenced");
     }
 
     /// 读取当前输出通道数与最大帧数（panic 兜底路径专用）。
     ///
-    /// 使用 `PoisonError::into_inner()` 容忍被前序 panic 污染的 mutex——panic 发生时
+    /// 使用 `PoisonError::into_inner()` 容忍被前序 panic 污染的 mutex：panic 发生时
     /// 锁内数据本身仍有效（仅锁标记 poisoned），此路径保证**不二次 panic**。
     fn out_channel_count_safe(&self) -> (usize, usize) {
         let inner = self.mutex.lock().unwrap_or_else(|e| e.into_inner());

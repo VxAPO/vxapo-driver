@@ -1,4 +1,4 @@
-//! sys/audio_defs.rs — Windows 音频基础定义（规范 3.5）
+//! sys/audio_defs.rs — Windows 音频基础定义
 //!
 //! 职责：提供通道掩码位标志常量、标准布局常量，以及通道掩码兜底/通道名映射函数。
 //!
@@ -121,7 +121,7 @@ pub fn default_channel_mask(channels: u32) -> u32 {
 /// 掩码为 0 时按通道数兜底到 `default_channel_mask` 后重试。
 pub fn get_channel_names(mask: u32) -> Vec<String> {
     let mask = if mask == 0 {
-        // 兜底需要通道数——此处仅处理 mask==0 的情况：
+        // 兜底需要通道数，此处仅处理 mask==0 的情况：
         // 调用方应传入非零掩码；若为 0 我们无法推断通道数，返回空列表。
         return Vec::new();
     } else {

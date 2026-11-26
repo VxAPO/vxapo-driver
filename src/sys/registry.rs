@@ -1,4 +1,4 @@
-//! sys/registry.rs — 注册表模块（规范 3.4，按 windows-rs 0.62.2 真实 API）
+//! sys/registry.rs — 注册表模块，按 windows-rs 0.62.2 真实 API
 
 use windows::Win32::Foundation::WIN32_ERROR;
 use windows::Win32::System::Registry::{
@@ -14,7 +14,7 @@ use crate::utils::vx_error::{Result, VxApoError};
 /// Windows 错误码（`WIN32_ERROR`）→ `VxApoError::Registry`。
 ///
 /// 本模块是注册表语义的唯一来源：把 Windows 错误在这里就归类为 `Registry`，
-/// 上层调用点无需再依赖「windows 错误一律映射 Registry」的隐式转换。
+/// 上层调用点省去「windows 错误一律映射 Registry」的隐式转换。
 fn win32_err(err: WIN32_ERROR) -> VxApoError {
     err_from_hr(windows::core::HRESULT(
         (0x8007_0000u32 | (err.0 & 0xFFFF)) as i32,
@@ -30,7 +30,7 @@ const SAM_READ: REG_SAM_FLAGS = REG_SAM_FLAGS(0x0002_0019); // KEY_READ = STANDA
 const SAM_ALL: REG_SAM_FLAGS = REG_SAM_FLAGS(0x000F_003F); // KEY_ALL_ACCESS
 
 // KEY_SET_VALUE | KEY_QUERY_VALUE（写值/删值，不含 KEY_CREATE_SUB_KEY）。
-// MMDevices 端点 FxProperties 键 ACL 只给 Administrators SetValue,ReadKey——
+// MMDevices 端点 FxProperties 键 ACL 只给 Administrators SetValue,ReadKey，
 // 请求 KEY_ALL_ACCESS（含 CreateSubKey 位）会超权限被 RegCreateKeyExW 拒绝（0x80070005）。
 const SAM_SET_VALUE: REG_SAM_FLAGS = REG_SAM_FLAGS(0x0000_0002 | 0x0000_0001);
 
@@ -90,7 +90,7 @@ impl RegKey {
     /// 创建或打开子键（KEY_ALL_ACCESS）。
     ///
     /// **MMDevices 注意**：Windows 对 `MMDevices\...\Properties` 键的 ACL 仅授予
-    /// Administrators `SetValue,ReadKey`（无 CreateSubKey）——此场景请求 KEY_ALL_ACCESS
+    /// Administrators `SetValue,ReadKey`（无 CreateSubKey），此场景请求 KEY_ALL_ACCESS
     /// 会因含 KEY_CREATE_SUB_KEY 位而拒绝访问（0x80070005）。已存在的键请用
     /// [`Self::open_for_write`]（仅 KEY_SET_VALUE|KEY_QUERY_VALUE），新建键才用 create。
     pub fn create(root: HKEY, sub_key: &str) -> Result<Self> {
@@ -98,7 +98,7 @@ impl RegKey {
         let mut handle = HKEY::default();
         let opts = REG_OPEN_CREATE_OPTIONS(0); // REG_OPTION_NON_VOLATILE
 
-        // SAFETY: 同 open()——root/sub_key 有效且存活；SAM_ALL 由常量给出；handle 为出参，
+        // SAFETY: root/sub_key 有效且存活，SAM_ALL 由常量给出，handle 为出参；
         // 仅在返回成功（win32_ok 校验）时被 RegKey 接管。
         let err = unsafe {
             RegCreateKeyExW(
@@ -119,12 +119,12 @@ impl RegKey {
 
     /// 以 KEY_SET_VALUE|KEY_QUERY_VALUE 打开已存在子键（写值/删值用）。
     ///
-    /// MMDevices 端点键 ACL 只给 Administrators SetValue/ReadKey——请求含 CreateSubKey
+    /// MMDevices 端点键 ACL 只给 Administrators SetValue/ReadKey，请求含 CreateSubKey
     /// 的 KEY_ALL_ACCESS 会被拒。只请求写值所需的最小权限即可成功。
     pub fn open_for_write(root: HKEY, sub_key: &str) -> Result<Self> {
         let sub_key = HSTRING::from(sub_key);
         let mut handle = HKEY::default();
-        // SAFETY: 同 open()——root 有效、sub_key 为存活 HSTRING、handle 为出参；
+        // SAFETY: root 有效、sub_key 为存活 HSTRING、handle 为出参；
         // 仅申请 KEY_SET_VALUE|KEY_QUERY_VALUE，不触发 ACL 超权限问题。
         let err = unsafe { RegOpenKeyExW(root, &sub_key, None, SAM_SET_VALUE, &mut handle) };
         win32_ok(err)?;
@@ -249,7 +249,7 @@ impl RegKey {
     /// - `Err`：访问失败等其它错误（审查 #6：不得把 ERROR_ACCESS_DENIED 当不存在）。
     pub fn value_exists(&self, name: &str) -> Result<bool> {
         let name = HSTRING::from(name);
-        // SAFETY: 只做存在性探测——句柄与 name 有效，所有输出参数为 None，
+        // SAFETY: 只做存在性探测，句柄与 name 有效，所有输出参数为 None，
         // 不涉及任何缓冲区读写。
         let err = unsafe { RegQueryValueExW(self.handle, &name, None, None, None, None) };
         if err.0 == 0 {
@@ -328,7 +328,7 @@ impl RegKey {
             let mut buf = vec![0u16; 512];
             loop {
                 let mut len = buf.len() as u32;
-                // SAFETY: 同 enum_sub_keys——buf 容量足够且以 len 传入，句柄有效；
+                // SAFETY: buf 容量足够且以 len 传入，句柄有效；
                 // API 只写 buf 与其长度，不越界。
                 let err = unsafe {
                     RegEnumValueW(
@@ -430,7 +430,7 @@ impl RegKey {
     ///
     /// APO 处理模式注册（EAPO DeviceAPOInfo.cpp 74-77/603-638）：
     /// `{d3993a3f-...},{PID}` 槽位的 ProcessingModes 值是 REG_MULTI_SZ，
-    /// 值 = 处理模式 GUID（如 AUDIO_SIGNALPROCESSINGMODE_DEFAULT）——Windows
+    /// 值 = 处理模式 GUID（如 AUDIO_SIGNALPROCESSINGMODE_DEFAULT）。Windows
     /// 音频引擎按此值判定「该槽位 APO 参与哪个处理模式」，缺了它父槽位 APO 不被加载。
     pub fn write_multi_value(&self, name: &str, values: &[String]) -> Result<()> {
         let name = HSTRING::from(name);
@@ -466,7 +466,7 @@ impl RegKey {
     /// 递归删除当前键下的直接/间接子键（幂等）。
     ///
     /// `relative_child` 是**相对当前句柄的子键路径**（如 `"Child"`），不是完整
-    /// 注册表路径——`RegDeleteTreeW` 的 name 相对句柄解析，传完整路径会静默
+    /// 注册表路径。`RegDeleteTreeW` 的 name 相对句柄解析，传完整路径会静默
     /// 空操作（语义修正，审查 #7 根因）。删除整棵绝对路径子树请用
     /// [`delete_tree`]。
     pub fn delete_sub_key(&self, relative_child: &str) -> Result<()> {
@@ -536,7 +536,7 @@ pub fn split_key(path: &str) -> Result<(HKEY, &str)> {
     Ok((root, rest))
 }
 
-/// 递归删除子树（幂等，不需要已打开的句柄）。
+/// 递归删除子树（幂等，只用路径即可）。
 pub fn delete_tree(root: HKEY, sub_key: &str) -> Result<()> {
     let sub_key = HSTRING::from(sub_key);
     // SAFETY: root 为调用方保证有效的 HKEY，sub_key 为存活 HSTRING 且是相对 root 的
@@ -662,7 +662,7 @@ fn dump_key_recursive(
                 }
             }
             Err(e) => {
-                log::warn!("save_to_file: 读取值 {name} 失败：{e}——备份不完整（调用方应视为警告）")
+                log::warn!("save_to_file: 读取值 {name} 失败：{e}，备份不完整（调用方应视为警告）")
             }
         }
     }
@@ -678,7 +678,7 @@ fn dump_key_recursive(
     Ok(())
 }
 
-/// 根键 → `.reg` 文件头部名称（不再固定写 HKEY_LOCAL_MACHINE）。
+/// 根键 → `.reg` 文件头部名称（按实际根键写出）。
 fn root_display_name(root: HKEY) -> &'static str {
     if root.0 == HKEY_LOCAL_MACHINE.0 {
         "HKEY_LOCAL_MACHINE"
@@ -783,7 +783,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let _ = delete_tree(TEST_ROOT, EXPORT_KEY);
 
-        // 根头不再固定 HKLM。
+        // 根头按实际根键写出。
         assert!(content.contains("[HKEY_CURRENT_USER\\"));
         // QWORD 完整 8 字节小端（0x88 在前：88,77,66,55,44,33,22,11）。
         assert!(content.contains("=hex(b):88,77,66,55,44,33,22,11"));

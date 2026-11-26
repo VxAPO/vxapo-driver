@@ -1,19 +1,19 @@
-//! config/watcher.rs — 配置文件变更监控（规范 6.2，事件驱动）
+//! config/watcher.rs — 配置文件变更监控，事件驱动
 //!
 //! **职责**：监控配置目录变更（Win32 事件驱动，对齐 EAPO `notificationThread`）。
-//! 不再使用轮询模式（旧 2000ms 轮询延迟高、浪费 CPU）。
+//! 事件通知模式（轮询延迟高且浪费 CPU）。
 //!
-//! **目录级语义**：`FindFirstChangeNotificationW` 是目录级通知——只告知
+//! **目录级语义**：`FindFirstChangeNotificationW` 是目录级通知，只告知
 //! "监控目录下有变更"，**不提供具体文件名**（文件名信息只有 `ReadDirectoryChangesW`
 //! 扩展才有）。因此统一 `DirectoryChanged(watch_dir)`，不做逐文件过滤；
 //! object 层 `hot_reload`（7.1.18）对任何目录变更：128KB 闸门 → 重新解析 →
-//! spec 指纹比对（与 active_spec 逐项比较）——内容未变幂等跳过。
+//! spec 指纹比对（与 active_spec 逐项比较），内容未变幂等跳过。
 //!
-//! **线程模型**：本结构体**不自启线程**——`wait_and_handle` 由调用方
+//! **线程模型**：本结构体**不自启线程**，`wait_and_handle` 由调用方
 //! （object/apo.rs `start_watcher`）在自建线程内循环调用；`shutdown_event`
 //! 由 APO 实例持有，`UnlockForProcess` 时 `SetEvent` 触发退出 + join。
-//! （new 注释的"启动 watcher 线程"为模板残留—— API 明确 2 参、
-//!   线程由 object 层驱动，见 `object 7.1.9`。）
+//! （new 的入参为 2 个，
+//!   线程由 object 层驱动。）
 
 use std::path::PathBuf;
 
@@ -40,7 +40,7 @@ const DEDUP_WINDOW_MS: u32 = 10;
 #[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WatchEvent {
-    /// 监控目录内发生变更（**目录级通知**——`FindFirstChangeNotificationW`
+    /// 监控目录内发生变更（**目录级通知**：`FindFirstChangeNotificationW`
     /// 不提供具体文件名（澄清），无法逐文件过滤）。
     /// 触发方（object/apo.rs hot_reload）重新解析 config.toml，经 spec 指纹
     /// 比对决定是否真正切换（内容未变 → 幂等跳过，无听感副作用）。
@@ -55,7 +55,7 @@ pub enum WatchEvent {
 
 /// 配置目录变更监控器（事件驱动）。
 ///
-/// 核心：监控 **目录**（非文件——文件被删除重建时句柄失效，目录天然健壮）。
+/// 核心：监控 **目录**（文件被删除重建时句柄失效，目录天然健壮）。
 /// `wait_and_handle` 阻塞直到目录变更或 shutdown，由调用方线程循环驱动；
 /// 10ms 去重窗口合并编辑器多次通知；shutdown 时置位事件使循环退出。
 pub struct ConfigWatcher {
@@ -75,7 +75,7 @@ impl ConfigWatcher {
     ///
     /// - `watch_dir`：**监控目录**（如 `Documents\VxAPO\{GUID}`），非 config.toml 文件本身
     /// - `shutdown_event`：外部持有的退出事件（APO 实例持有；UnlockForProcess 时
-    ///   `SetEvent` 后 join 线程—— 生命周期随锁定周期）
+    ///   `SetEvent` 后 join 线程，生命周期随锁定周期）
     ///
     /// 若 `FindFirstChangeNotificationW` 失败（目录不存在等），`notify_handle`
     /// 为无效句柄，`wait_and_handle` 立即返回 `false`（等效不监控）。
@@ -182,10 +182,10 @@ impl ConfigWatcher {
         if !self.notify_handle.is_invalid() {
             // Safety: 关闭 FindFirstChangeNotificationW 返回的通知句柄。
             let _ = unsafe { FindCloseChangeNotification(self.notify_handle) };
-            // 标记失效（幂等：重复 shutdown 不再重复关闭）。
+            // 标记失效（幂等：重复 shutdown 只关闭一次）。
             self.notify_handle = HANDLE(std::ptr::null_mut());
         }
-        // 不关闭 shutdown_event——由 APO 实例在 Drop/Unlock 统一管理，
+        // 不关闭 shutdown_event，由 APO 实例在 Drop/Unlock 统一管理，
         // 避免 ConfigWatcher 与 ApoObject 生命周期竞态（双关闭）。
     }
 
@@ -215,7 +215,7 @@ impl ConfigWatcher {
 }
 
 // Safety: ConfigWatcher 持有的 HANDLE（FindFirstChangeNotificationW 返回的目录通知句柄）
-// 是句柄值（非拥有指针），跨线程传递合法——wait_and_handle 在任一线程调用均有效
+// 是句柄值（非拥有指针），跨线程传递合法；wait_and_handle 在任一线程调用均有效
 // （Windows API 句柄线程安全）。shutdown_event 由 APO 实例创建、跨线程只读/置位。
 unsafe impl Send for ConfigWatcher {}
 
@@ -240,7 +240,7 @@ mod tests {
 
     #[test]
     fn watcher_tracks_registry_hash() {
-        // poll_registry 无需真实句柄（new 失败不影响哈希追踪）。
+        // poll_registry 用占位句柄即可（new 失败不影响哈希追踪）。
         let dir = std::env::temp_dir().join("vxapo_watcher_test_nonexist");
         let shutdown = HANDLE(std::ptr::null_mut());
         let mut watcher = ConfigWatcher::new(dir, shutdown);

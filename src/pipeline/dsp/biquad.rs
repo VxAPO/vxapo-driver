@@ -10,7 +10,7 @@
 //! 完成后做有限性 + 极点稳定性校验，非法回退直通（P0 护栏）。
 //!
 //! 生产路径（DF2T）使用 `repr(C)` f64 `BiquadState`：16 字节固定布局、
-//! FMA 单指令、硬件 FTZ/DAZ 下无需逐采样冲刷次正规数。
+//! FMA 单指令、硬件 FTZ/DAZ 下省略逐采样冲刷次正规数。
 //!
 //! 此模块仅依赖 `f32/f64`、`Filter` trait 与 `dsp/math.rs`，不依赖 Windows API。
 
@@ -96,7 +96,7 @@ pub enum BiquadType {
 /// - `filter_type`：滤波器类型
 /// - `fc`：中心/截止频率（Hz），自动 clamp 到 `[FILTER_FREQ_MIN_HZ, 0.45*sr]`
 /// - `gain_db`：增益（dB），经 `clamp_gain_db`（Peaking / LowShelf / HighShelf 用于目标电平；
-///   LowPass / HighPass 把增益乘到通带——0 dB 时保持纯滤波行为）
+///   LowPass / HighPass 把增益乘到通带，0 dB 时保持纯滤波行为）
 /// - `q`：品质因数，自动 clamp 到 `[Q_MIN, Q_MAX]`
 /// - `sample_rate`：采样率（Hz），0 → 直通
 ///
@@ -339,7 +339,7 @@ impl Default for BiquadState {
 /// 或显式 `Channel: L R` 选中两个通道），两个通道共用同一份系数，
 /// 用 `__m128d` 两路 f64 并行处理。
 ///
-/// **注意**：`Channel:` 语义是选择通道应用滤波——若作用域为 1 个通道
+/// **注意**：`Channel:` 语义是选择通道应用滤波。若作用域为 1 个通道
 /// （如 `Channel: L` 或 `Channel: R`），`num_channels == 1`，本路径不触发，
 /// 由标量路径处理，不会误碰另一通道。
 ///

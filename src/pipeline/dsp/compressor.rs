@@ -1,59 +1,48 @@
 //! Compressor（动态范围压缩器）
 //!
-//! 按「合适、好懂、负增益」重做的参数模型，共五个参数：
-//! `threshold_db` / `ratio` / `lift` / `attack_ms` / `mix`。
+//! 五个参数：`threshold_db` / `ratio` / `lift` / `attack_ms` / `mix`。
 //!
 //! 算法结构（每帧，全声道联动检测）：
-//! 1. 全声道瞬时功率 → 两级检测：
+//! 1. 全声道瞬时功率送入两级检测：
 //!    - **慢轴响度**（主检测，mean-square 非对称极点：上行 `AXIS_RISE_TIME_CONST_S`、
-//!      下行 `AXIS_FALL_TIME_CONST_S`——上行慢是「整体平移」成立的前提，下行快
-//!      保证段落结束后恢复不拖沓）
-//!      加 `AXIS_CREST_COMP_DB` crest 补偿对齐原峰值口径：检测的是段落响度轴，
-//!      增益在音符/瞬态尺度上近似恒定 → 每个音符的峰与峰身**等比平移**
-//!      （crest 原样保留，EQ 式搬运），响度控制只发生在段落之间。
-//!      旧版以峰值包络直接驱动曲线时，attack 拉开让峰漏过、峰身被全额压掉
-//!      （同击内峰/身偏移差可达 9dB，crest 被吹大）——这就是「强行压下去、不自然」的来源；
-//!    - **峰值包络**（瞬时 attack + 深度加权速率释放，dB 域表针式）降级为
-//!      **抬升封顶专用**：`lift` 量按「阈值-包络」封顶，保住「lift>0 输出恒 ≤ 阈值」
-//!      的不削波契约；电平突增的瞬态瞬间撤销抬升（绝不对瞬时大信号做提升）。
-//!      释放速率仍随压制深度加权（深压 30dB/s、浅压 180dB/s，低频纹波停在掩蔽区）；
-//! 3. 静态曲线（固定 3dB 软膝，膝宽不作参数——效果只在阈值附近一条缝里可感，
-//!    属于「不知道调了会干嘛」的旋钮）：判定分支按**慢轴读数**——
-//!    阈值右侧按 `1 - 1/ratio` 削减（压大），阈值左侧按 `lift` 朝阈值抬升
-//!    （放小，抬升量 = `u × min(阈值-峰值包络, 24dB)`，恒不过阈值）；
-//!    膝区用端点值/斜率匹配的 cubic Hermite 过渡，
-//!    `lift = 0` 时**逐位退化**为原 x² 插值，默认行为不变；
-//! 4. 目标增益在 dB 域平滑：attack（压缩增加）快、release 慢
-//!    （慢轴目标缓变：上行 ≤8.7dB/s、下行 ≤21.7dB/s，attack 主要作用于
-//!    抬升退出等快变场景）；
-//!    抬升生效走 release（慢、平滑）、退出走 attack（快、不漏瞬态）；
-//!    **释放固定自动，双极点权重随压制深度加权**：快极点 100ms、慢极点 600ms，
-//!    深压（≥`AUTO_RELEASE_DEPTH_FULL_DB`）按 0.3/0.7 混合——慢尾巴保证持续段
-//!    与低频不泵浦；浅压慢权重随深度立方退到 0、基本纯走快极点——快节奏的
-//!    浅层压制在拍间隔内能喘气（固定权重时浅压也拖 600ms 尾巴，快节奏会越压越闷）。
-//!    无需手调，也不存在手动档；
+//!      下行 `AXIS_FALL_TIME_CONST_S`）。上行慢是「整体平移」成立的前提，下行快
+//!      保证段落结束后及时恢复。加 `AXIS_CREST_COMP_DB` crest 补偿对齐峰值口径：
+//!      检测段落响度轴，增益在音符/瞬态尺度上近似恒定，于是每个音符的峰与峰身
+//!      **等比平移**（crest 原样保留），响度控制只发生在段落之间。
+//!    - **峰值包络**（瞬时 attack + 深度加权速率释放，dB 域表针式）只用于
+//!      **抬升封顶**：`lift` 量按「阈值-包络」封顶，保证 lift>0 时输出恒 ≤ 阈值。
+//!      电平突增的瞬态立即撤销抬升。释放速率随压制深度加权（深压 30dB/s、
+//!      浅压 180dB/s，低频纹波停在掩蔽区）。
+//! 3. 静态曲线（固定 3dB 软膝，膝宽不作参数）：判定分支读**慢轴**，
+//!    阈值右侧按 `1 - 1/ratio` 削减，阈值左侧按 `lift` 朝阈值抬升
+//!    （抬升量 = `u × min(阈值-峰值包络, 24dB)`，恒不过阈值）。
+//!    膝区用端点值与斜率匹配的 cubic Hermite 过渡，`lift = 0` 时退化为 x² 插值。
+//! 4. 目标增益在 dB 域平滑：attack 快、release 慢（慢轴目标缓变：上行 ≤8.7dB/s、
+//!    下行 ≤21.7dB/s）。抬升生效走 release，退出走 attack。
+//!    释放固定自动，双极点权重随压制深度加权：快极点 100ms、慢极点 600ms，
+//!    深压（≥`AUTO_RELEASE_DEPTH_FULL_DB`）按 0.3/0.7 混合，慢尾巴保证持续段
+//!    与低频不泵浦；浅压慢权重随深度立方退到 0，基本纯走快极点。
 //! 5. 输出 = 输入 × 10^(-gr/20)，按 `mix` 与原声等比混合（dry = 1 - mix）。
 //!
-//! **不削波的自然保证**：lift=0 时 `10^(-gr/20) ≤ 1` 恒成立、混合权重和恒为 1，
-//! 恒有 `|out| ≤ |in|`；lift>0 时包络恒 ≥ 瞬时电平，抬升量按「阈值-包络」封顶，
-//! 输出电平恒 ≤ 阈值（≤0dBFS）。两种情况都不需要 makeup、不需要限幅。
+//! **不削波保证**：lift=0 时 `10^(-gr/20) ≤ 1` 恒成立、混合权重和恒为 1，
+//! 故 `|out| ≤ |in|`；lift>0 时包络恒 ≥ 瞬时电平，抬升量按「阈值-包络」封顶，
+//! 输出电平恒 ≤ 阈值。两种情况都省去 makeup 与限幅。
 //!
 //! config 语法（`[[effects]]` 段）：
-//! `type = "compressor"` + `threshold_db` / `ratio` / `lift` / `attack_ms` /
-//! `mix`（旧 `wet` / `dry` 字段忽略；`release_ms` 已移除——释放固定自动，
-//! 该键未声明，配置中出现会按未知键拒绝）。
+//! `type = "compressor"` + `threshold_db` / `ratio` / `lift` / `attack_ms` / `mix`。
+//! `wet` / `dry` 字段忽略；`release_ms` 未声明，配置中出现按未知键拒绝。
 
 use crate::pipeline::dsp::filter::Filter;
 
 /// 固定软膝宽度（dB）。
 const KNEE_DB: f32 = 3.0;
-/// 抬升量的电平差上限（dB）：再深的安静部分也不再多抬。
+/// 抬升量的电平差上限（dB）：抬升到此为止。
 const LIFT_CAP_DB: f32 = 24.0;
 /// 慢轴上升时间常数（s）：音符尺度上增益近似恒定（等比平移、crest 保留）的来源，
-/// 比音符间隔长是「整体平移」成立的前提——**上行不得缩短**。
+/// 比音符间隔长是「整体平移」成立的前提，**上行不得缩短**。
 const AXIS_RISE_TIME_CONST_S: f32 = 0.5;
 /// 慢轴回落时间常数（s）：段落结束后的恢复速度（回落斜率 ≈ 4.343/τ dB/s）。
-/// 对称 0.5s 时深压目标归零要 1.5s+，响亮段落后的安静内容被压着不放——
+/// 对称 0.5s 时深压目标归零要 1.5s+，响亮段落后的安静内容被压着不放，
 /// 「慢吞吞的闷感」来源。0.2s 把该段压到 ≈0.6s；下行加速不经过上行期的
 /// 平移性质（平移由上升常数决定），代价是节奏型素材的轴读数略偏低。
 const AXIS_FALL_TIME_CONST_S: f32 = 0.2;
@@ -75,7 +64,7 @@ const AUTO_RELEASE_DEPTH_FULL_DB: f32 = 6.0;
 /// 包络释放速率（dB/s，深压基准）。折中：40Hz 稳态纹波 ≈0.4dB（速率停在掩蔽区），
 /// 越过阈值后回到阈值约 `(峰值-阈值)/速率` 秒，与球迹 release 同量级。
 const ENVELOPE_RELEASE_DB_PER_S: f32 = 30.0;
-/// 包络释放速率（dB/s，浅压值）。浅压时目标回落更快——快节奏的八分音符间隙
+/// 包络释放速率（dB/s，浅压值）。浅压时目标回落更快，快节奏的八分音符间隙
 /// （≈107ms）里固定 30dB/s 只够目标降 2~3dB，极点再快也追不出呼吸感；
 /// 浅压加速到此值让目标在间隙内归零。深压保持基准速率（低频不泵浦口径不变）。
 /// 上限由 20Hz 浅压稳态纹波（速率×半周期 ≤2.5dB）反推，不破低频掩蔽口径。
@@ -169,7 +158,7 @@ impl CompressorFilter {
         } else if over >= half {
             over * slope
         } else {
-            // 膝区：cubic Hermite——两端值取左右分支在边缘的取值、两端斜率与左右
+            // 膝区：cubic Hermite，两端值取左右分支在边缘的取值、两端斜率与左右
             // 分支一致（C1 连续）。lift=0 时退化为原 x² 插值（h'(0)=0、h'(1)=2）。
             let x = (over + half) / knee_db.max(1e-3);
             let xx = x * x;
@@ -201,7 +190,7 @@ impl Filter for CompressorFilter {
         self.release_fast_c = 1.0 - (-1.0 / (fast * sr)).exp();
         self.release_slow_c = 1.0 - (-1.0 / (slow * sr)).exp();
         self.env_rel_step = ENVELOPE_RELEASE_DB_PER_S / sr;
-        // 慢轴：mean-square 非对称极点（主检测）——上行慢（保平移）、下行快（保恢复）。
+        // 慢轴：mean-square 非对称极点（主检测），上行慢（保平移）、下行快（保恢复）。
         self.axis_c_up = 1.0 - (-1.0 / (AXIS_RISE_TIME_CONST_S * sr)).exp();
         self.axis_c_down = 1.0 - (-1.0 / (AXIS_FALL_TIME_CONST_S * sr)).exp();
         self.axis_ms = POWER_FLOOR;
@@ -266,7 +255,7 @@ impl Filter for CompressorFilter {
             // 3) 静态曲线（固定软膝，判定按慢轴读数）→ 目标削减。
             let target_gr = Self::curve(axis_db, threshold, ratio, KNEE_DB, lift_db);
 
-            // 4) dB 域平滑：attack 快、release 慢。双极点并行——快/慢极点各自朝
+            // 4) dB 域平滑：attack 快、release 慢。双极点并行，快/慢极点各自朝
             //    目标平滑，无切换点。慢极点权重随当前压制深度加权：深压 0.7
             //    （600ms 尾巴，持续段与低频不泵浦），浅压按深度立方退到 0（快极点）。
             //    attack 阶段两极点同系数，混合权重不影响攻击速度
@@ -437,7 +426,7 @@ mod tests {
     #[test]
     fn attack_is_smoothed_no_jump() {
         // 阶跃超阈值输入：慢轴检测下目标上行以 ≤8.7dB/s 缓变（冷启动从底噪充电），
-        // 增益削减必须从 0 平滑爬升——首 2ms 无跳变（=0），100ms 内仍在轴速率给出的
+        // 增益削减必须从 0 平滑爬升：首 2ms 无跳变（=0），100ms 内仍在轴速率给出的
         // 上界之内且单调上升。
         let mut f = CompressorFilter::new(CompressorParams {
             threshold_db: -12.0,
@@ -509,7 +498,7 @@ mod tests {
     #[test]
     fn lift_boosts_quiet_toward_threshold() {
         // 阈下 -30dBFS 正弦、u=0.5：抬升 = 0.5 × (-12 - (-30)) = 9dB。
-        // 抬升生效走 release——自动释放慢极点 τ=600ms，3s 才充分收敛。
+        // 抬升生效走 release：自动释放慢极点 τ=600ms，3s 才充分收敛。
         let mut f = CompressorFilter::new(CompressorParams {
             threshold_db: -12.0,
             ratio: 3.0,
@@ -559,7 +548,7 @@ mod tests {
 
     #[test]
     fn bass_envelope_ripple_is_small() {
-        // 低频稳态正弦：释放纹波必须有界。env 纹波 ≈ 当前速率×半周期——本条件
+        // 低频稳态正弦：释放纹波必须有界。env 纹波 ≈ 当前速率×半周期，本条件
         // （gr≈8.7dB，深压口径速率 30dB/s）20Hz ≈0.75dB、40Hz ≈0.4dB，按速率感知
         // 口径断言；**可听的是 GR 纹波**（慢轴 + 两级分离把 env 纹波滤干净），
         // 维持原严口径。慢轴冷启动 τ=0.5s 收敛约 1.5s，采样跳过前 2s。
@@ -725,7 +714,7 @@ mod tests {
 
     #[test]
     fn auto_release_has_head_and_tail() {
-        // 同一信号（2s 过阈值建立 GR → 骤降 400ms）：双极点结构必须可检出——
+        // 同一信号（2s 过阈值建立 GR → 骤降 400ms）：双极点结构必须可检出，
         // 快极点（头部）比慢极点（尾巴）释放得多，输出严格介于两者之间。
         let mut f = CompressorFilter::new(CompressorParams {
             threshold_db: -12.0,

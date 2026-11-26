@@ -1,4 +1,4 @@
-//! pipeline/realtime/contract.rs — 实时安全（RT-safety）契约（规范 4.7）
+//! pipeline/realtime/contract.rs — 实时安全（RT-safety）契约
 //!
 //! 生产路径的接入点：`object/apo/process.rs::apo_process`（RT 线程入口，创建
 //! `RtGuard`）与热重载线程的 `hot_reload_impl`（用 `rt_require_non_rt!` 断言
@@ -24,11 +24,11 @@ use std::cell::Cell;
 /// - 不 panic（无 `unwrap()`、`expect(）`、越界索引)
 /// - 不调用任何非 `RtSafe` 标记的方法
 ///
-/// `initialize` / `new` 等构造方法不受此约束——它们在非实时路径中调用。
+/// `initialize` / `new` 等构造方法例外，它们在非实时路径中调用。
 ///
-/// `Send + Sync` 上界（规范 4.7）：RT 类型要能在实时线程与构造线程之间传递/共享，
+/// `Send + Sync` 上界：RT 类型要能在实时线程与构造线程之间传递/共享，
 /// 缺少这两个 auto trait 的标记没有意义。
-#[allow(dead_code)] // 规范 4.7 承诺的公开标记 trait：暂无仓内实现者，按规范保留
+#[allow(dead_code)] // 公开标记 trait：暂无仓内实现者，作为 API 契约保留
 pub unsafe trait RtSafe: Send + Sync {}
 
 /// 标记类型可以在实时路径中使用（值语义，无副作用）。
@@ -36,34 +36,34 @@ pub unsafe trait RtSafe: Send + Sync {}
 /// # Safety
 ///
 /// 类型必须是 `Copy`，不包含任何非 `RtSafe` 的字段。
-#[allow(dead_code)] // 规范 4.7 承诺的公开标记 trait：暂无仓内消费者，按规范保留
+#[allow(dead_code)] // 公开标记 trait：暂无仓内消费者，作为 API 契约保留
 pub unsafe trait RtCopy: Copy {}
 
 // SAFETY: f32 是 Copy、无堆分配、无 Drop、方法无副作用，满足 RtCopy 约束。
 unsafe impl RtCopy for f32 {}
-// SAFETY: f64 同上（Copy + 无副作用）。
+// SAFETY: f64 是 Copy 类型，无堆分配、无 Drop，方法无副作用，满足 RtCopy 约束。
 unsafe impl RtCopy for f64 {}
-// SAFETY: i8 同上（Copy + 无副作用）。
+// SAFETY: i8 是 Copy 类型，无堆分配、无 Drop，方法无副作用，满足 RtCopy 约束。
 unsafe impl RtCopy for i8 {}
-// SAFETY: i16 同上（Copy + 无副作用）。
+// SAFETY: i16 是 Copy 类型，无堆分配、无 Drop，方法无副作用，满足 RtCopy 约束。
 unsafe impl RtCopy for i16 {}
-// SAFETY: i32 同上（Copy + 无副作用）。
+// SAFETY: i32 是 Copy 类型，无堆分配、无 Drop，方法无副作用，满足 RtCopy 约束。
 unsafe impl RtCopy for i32 {}
-// SAFETY: i64 同上（Copy + 无副作用）。
+// SAFETY: i64 是 Copy 类型，无堆分配、无 Drop，方法无副作用，满足 RtCopy 约束。
 unsafe impl RtCopy for i64 {}
-// SAFETY: u8 同上（Copy + 无副作用）。
+// SAFETY: u8 是 Copy 类型，无堆分配、无 Drop，方法无副作用，满足 RtCopy 约束。
 unsafe impl RtCopy for u8 {}
-// SAFETY: u16 同上（Copy + 无副作用）。
+// SAFETY: u16 是 Copy 类型，无堆分配、无 Drop，方法无副作用，满足 RtCopy 约束。
 unsafe impl RtCopy for u16 {}
-// SAFETY: u32 同上（Copy + 无副作用）。
+// SAFETY: u32 是 Copy 类型，无堆分配、无 Drop，方法无副作用，满足 RtCopy 约束。
 unsafe impl RtCopy for u32 {}
-// SAFETY: u64 同上（Copy + 无副作用）。
+// SAFETY: u64 是 Copy 类型，无堆分配、无 Drop，方法无副作用，满足 RtCopy 约束。
 unsafe impl RtCopy for u64 {}
-// SAFETY: usize 同上（Copy + 无副作用）。
+// SAFETY: usize 是 Copy 类型，无堆分配、无 Drop，方法无副作用，满足 RtCopy 约束。
 unsafe impl RtCopy for usize {}
-// SAFETY: isize 同上（Copy + 无副作用）。
+// SAFETY: isize 是 Copy 类型，无堆分配、无 Drop，方法无副作用，满足 RtCopy 约束。
 unsafe impl RtCopy for isize {}
-// SAFETY: bool 同上（Copy + 无副作用）。
+// SAFETY: bool 是 Copy 类型，无堆分配、无 Drop，方法无副作用，满足 RtCopy 约束。
 unsafe impl RtCopy for bool {}
 
 // ══════════════════════════════════════════════════════════════════════════════
@@ -77,7 +77,7 @@ unsafe impl RtCopy for bool {}
 /// **编译期能解决的问题，绝不拖到运行时**。
 ///
 /// `DspContext::rt_marker`（`PhantomData<RealtimeContext>`）将"此配置服务于 RT"的
-/// 语义前移到编译期；逐步将 `rt_assert_in_rt!` 运行时断言升级为编译期见证。
+/// 语义落在编译期；`rt_assert_in_rt!` 的运行时断言由编译期见证承担。
 pub struct RealtimeContext {
     _private: (),
 }
@@ -99,7 +99,7 @@ impl RealtimeContext {
 // 全局标志会互相污染。
 //
 // 用**深度计数**而非布尔量：嵌套守卫（如 RT 函数内部再取一次守卫）在
-// 内层 Drop 时不能把外层仍在的 RT 上下文清掉。
+// 内层 Drop 时保留外层仍有效的 RT 上下文。
 #[cfg(debug_assertions)]
 thread_local! {
     static RT_DEPTH: Cell<u32> = const { Cell::new(0) };
@@ -129,8 +129,8 @@ pub fn exit_rt_context() {
 ///
 /// `dead_code` 只在 release 下出现：debug 下由 `RT_DEPTH` 的读写与断言宏使用；
 /// release 下断言宏整体编译为空操作，本函数除被宏引用外暂无直接调用者。
-/// 它是规范 4.7 承诺的公开 API，故保留。
-#[allow(dead_code)] // 规范 4.7 承诺的公开 API：release 下断言宏编译为空，故暂无调用者
+/// 它是对外 API 契约的一部分，故保留。
+#[allow(dead_code)] // 公开 API：release 下断言宏编译为空，故暂无调用者
 #[inline(always)]
 pub fn is_rt_context() -> bool {
     #[cfg(debug_assertions)]
@@ -228,12 +228,12 @@ macro_rules! rt_require_non_rt {
 // 辅助：RT 安全的 slice 操作
 // ══════════════════════════════════════════════════════════════════════════════
 
-/// RT 安全的 slice 索引——debug 模式检查边界，release 模式使用 `get_unchecked`。
+/// RT 安全的 slice 索引：debug 模式检查边界，release 模式使用 `get_unchecked`。
 ///
 /// # Safety
 ///
 /// `index` 必须在 `[0, slice.len())` 范围内。
-#[allow(dead_code)] // 规范 4.7 承诺的公开 API：DSP 逐采样索引的 RT 安全替代，按规范保留
+#[allow(dead_code)] // 公开 API：DSP 逐采样索引的 RT 安全替代
 #[inline(always)]
 pub unsafe fn rt_index<T>(slice: &[T], index: usize) -> &T {
     debug_assert!(
@@ -252,7 +252,7 @@ pub unsafe fn rt_index<T>(slice: &[T], index: usize) -> &T {
 /// # Safety
 ///
 /// `index` 必须在 `[0, slice.len())` 范围内。
-#[allow(dead_code)] // 规范 4.7 承诺的公开 API：DSP 逐采样索引的 RT 安全替代，按规范保留
+#[allow(dead_code)] // 公开 API：DSP 逐采样索引的 RT 安全替代
 #[inline(always)]
 pub unsafe fn rt_index_mut<T>(slice: &mut [T], index: usize) -> &mut T {
     debug_assert!(
@@ -404,7 +404,7 @@ mod tests {
         rt_assert_in_rt!("test");
     }
 
-    // ── rt_index（不碰全局状态，不需要锁） ──────────────────────────────────
+    // ── rt_index（只碰局部状态，省去加锁） ──────────────────────────────────
 
     #[test]
     fn rt_index_reads_correctly() {
@@ -428,7 +428,7 @@ mod tests {
     #[should_panic(expected = "out of bounds")]
     fn rt_index_panics_on_out_of_bounds_debug() {
         let data = vec![1.0, 2.0];
-        // SAFETY: 刻意越界（5 >= len=2）——本用例就是要触发 debug 断言 panic，
+        // SAFETY: 刻意越界（5 >= len=2），本用例就是要触发 debug 断言 panic。
         // 不产生任何解引用后的读写。
         unsafe {
             rt_index(&data, 5);

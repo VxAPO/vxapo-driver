@@ -31,7 +31,7 @@ pub fn lock_increment() -> u32 {
 
 pub fn lock_decrement() -> u32 {
     // 零值保护（对齐 ref_count.rs CAS 模式）：LockServer(false) 的多余调用
-    // 不得把计数下溢成 u32::MAX——否则 DllCanUnloadNow 永久返回 S_FALSE。
+    // 计数不得下溢成 u32::MAX，否则 DllCanUnloadNow 永久返回 S_FALSE。
     let mut prev = LOCK_COUNT.load(Ordering::SeqCst);
     loop {
         if prev == 0 {
@@ -89,7 +89,7 @@ impl IClassFactory_Impl for ClassFactory_Impl {
         //
         // COM 聚合规范：CreateInstance 聚合时必须返回 **inner 的 IUnknown**（引擎外壳
         // 通过它 QI 非委托接口），并非返回 outer 指针（返回 outer/不建 inner = 空壳）。
-        // 引擎外壳 QI(IAPO) 需要 inner 提供 NonDelegatingQI——windows-rs #[implement]
+        // 引擎外壳 QI(IAPO) 需要 inner 提供 NonDelegatingQI，windows-rs #[implement]
         // 的自包含 IUnknown 没有该机制（探针 selfQI_IAPO_hr=0 只证明 inner 自 QI 可行，
         // 不代表引擎经外壳链能拿到）。
         //
@@ -97,14 +97,14 @@ impl IClassFactory_Impl for ClassFactory_Impl {
         // object/apo/aggregate.rs 的 NApo 完整实现（已落地）。
         if !punkouter.is_null() {
             let iid_unknown = IUnknown::IID;
-            // SAFETY: 同一契约——riid 由调用方保证指向有效 GUID。
+            // SAFETY: riid 由调用方保证指向有效 GUID。
             if unsafe { *riid } != iid_unknown {
                 return Err(Error::from(E_NOINTERFACE));
             }
         }
 
         // ── Step 4: 创建聚合外壳（NApo， 手写 vtable）──
-        // 聚合与非聚合统一走 create_aggregate——NApo 动态转发到内部 ApoObject，
+        // 聚合与非聚合统一走 create_aggregate，NApo 动态转发到内部 ApoObject，
         // 且实现 EAPO 聚合语义（QI(IUnknown)→outer、QI(接口）→inner、AddRef/Release→outer)。
         // windows-rs #[implement] 无 NonDelegating 分离，引擎聚合 QI(IAPO) 走不到 inner
         // → 弃用对象 → 无声；NApo 手写 vtable 补上该委托（08--audiodg-analysis §6）。
@@ -143,7 +143,7 @@ impl IClassFactory_Impl for ClassFactory_Impl {
             return Err(Error::from(hr));
         }
 
-        // EAPO ClassFactory.cpp:73 对齐：创建后立即 NonDelegatingRelease 工厂临时引用。
+        // EAPO 对齐：创建后立即 NonDelegatingRelease 工厂临时引用。
         // create_aggregate 初始 cref=1；QI 成功后 +1，这里释放工厂临时引用，
         // 最终由调用方持有的那一个引用负责销毁（不释放会永久泄漏 NApo）。
         // SAFETY: 此处释放的是工厂持有的**临时**引用（create_aggregate 的初始引用），
@@ -297,7 +297,7 @@ mod tests {
         use std::sync::atomic::{AtomicU32, Ordering};
 
         // 本测试经 CreateInstance→create_aggregate 真实创建并 drop ApoObject，
-        // 会触碰进程级 INST_COUNT/LOCK_COUNT——按 AGENTS §11 先取共享串行锁。
+        // 会触碰进程级 INST_COUNT/LOCK_COUNT，按 AGENTS §11 先取共享串行锁。
         let _serial = crate::object::ref_count::serial_lock();
 
         type QiFn =
@@ -371,7 +371,7 @@ mod tests {
         };
         let outer_ptr = (&mut outer as *mut Outer) as *mut c_void;
         // SAFETY: outer_ptr 指向本函数栈上存活、已按 COM 布局初始化的 Outer；
-        // from_raw 仅借用指针构造接口视图（测试内不转移所有权，不用来释放）。
+        // from_raw 仅借用指针构造接口视图（测试内不转移所有权，只用于读取）。
         let outer_unknown: IUnknown = unsafe { IUnknown::from_raw(outer_ptr) };
 
         let factory = create_factory(&CLSID_VXAPO_PRE_MIX).unwrap();
@@ -402,7 +402,7 @@ mod tests {
         // SAFETY: iao 是上一步 QI 成功返回的接口视图（非空），其 vtable 有效；
         // COM 布局保证第 2 项为 Release。
         let iao_vtbl = unsafe { *(iao as *const *const usize) };
-        // SAFETY: 同上——将 vtable 第 2 项转为 Release 签名。
+        // SAFETY: COM 布局规定 vtable 第 2 项为 Release，签名与 RefFn 一致。
         let iao_release: RefFn = unsafe { std::mem::transmute(*iao_vtbl.add(2)) };
         // SAFETY: iao 有效且持有 +1 引用，此处按 COM 规则释放该视图（委托 outer->Release）。
         unsafe { iao_release(iao) };

@@ -149,8 +149,8 @@ pub fn migrate_install(
         repair_install(new_guid, &target.name, mode)?;
         // 槽位改写要**重启端点**才生效：引擎缓存端点 APO 链，只改注册表不会
         // 立刻重载（新起的流仍加载旧 APO，直到端点/服务重建）。
-        // 注意：写/删 FxProperties 值本身**不需要**停服（只需 KEY_SET_VALUE 句柄，
-        // `open_for_write` 即是）——停服在这里没有「解锁」作用，故不再停服。
+        // 注意：写/删 FxProperties 值本身可在服务运行时完成（只需 KEY_SET_VALUE 句柄，
+        // `open_for_write` 即是）。停服在这里没有「解锁」作用，故跳过停服。
         let repair_endpoint_path = find_endpoint_path(new_guid)?;
         let is_capture = repair_endpoint_path.contains("Capture");
         if let Err(e) = crate::install::audiodg::restart_endpoint_device(new_guid, is_capture) {

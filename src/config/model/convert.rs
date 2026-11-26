@@ -117,16 +117,16 @@ impl FileEffect {
                 "lift",
                 "attack_ms",
                 "mix",
-                // —— 旧干湿字段兼容（忽略，由 mix 取代）——
+                // 旧干湿字段兼容（忽略，由 mix 取代）
                 "wet",
                 "dry",
-                // —— 旧 maximizer 兼容（忽略）——
+                // 旧 maximizer 兼容（忽略）
                 "gain_boost_db",
                 "max_output_db",
                 "target",
                 "lookahead_ms",
                 "dither",
-                // —— 旧 leveler 兼容（忽略）——
+                // 旧 leveler 兼容（忽略）
                 "target_rms_db",
                 "response_s",
                 "max_gain_db",
@@ -404,7 +404,7 @@ impl FileEffect {
                 Some(v) => finite_range(v, 1.0, 100.0, file, idx, "attack_ms")?,
                 None => d.attack_ms,
             },
-            // release_ms 已移除：释放固定自动（双极点），键未声明即拒绝。
+            // release_ms 未声明：释放固定自动（双极点），配置中出现按未知键拒绝。
             mix: match self.mix {
                 Some(v) => finite_range(v, 0.0, 1.0, file, idx, "mix")?,
                 None => d.mix,

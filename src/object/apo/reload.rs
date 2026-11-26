@@ -26,23 +26,23 @@ pub(crate) struct WatcherState {
     pub shutdown_event: Option<windows::Win32::Foundation::HANDLE>,
 }
 
-// SAFETY: 两个字段都是跨线程合法的“值型”句柄——`JoinHandle` 由 std 保证 Send/Sync；
+// SAFETY: 两个字段都是跨线程合法的"值型"句柄。`JoinHandle` 由 std 保证 Send/Sync；
 // `HANDLE` 是 Windows 内核对象的不透明句柄值（非拥有型指针），`WaitForMultipleObjects`
 // / `SetEvent` / `CloseHandle` 均可在任意线程调用。本结构只经 `Mutex` 访问（`ApoObject`
 // 已 unsafe impl Send/Sync），故显式断言 Send + Sync。
 unsafe impl Send for WatcherState {}
-// SAFETY: 同 Send——字段无内部可变性，&WatcherState 只读共享（句柄值读取）无数据竞争。
+// SAFETY: 字段无内部可变性，&WatcherState 只读共享（句柄值读取）无数据竞争。
 unsafe impl Sync for WatcherState {}
 
-/// 启动配置监控线程（object 7.1.9，外部驱动模型）。
+/// 启动配置监控线程（外部驱动模型）。
 ///
 /// 流程：CreateEventW(shutdown_event) → ConfigWatcher::new(watch_dir, shutdown_event)
 /// → spawn 线程循环 `wait_and_handle` → `hot_reload_impl`（DirectoryChanged → 重载）。
-/// 失败降级（watcher 未启动，仅日志）——不阻塞锁定（配置热重载失效但音频链路正常）。
+/// 失败降级（watcher 未启动，仅日志）：不阻塞锁定，配置热重载失效但音频链路正常。
 ///
-/// `#[implement]` 只暴露 `&self`（gen.rs：不向安全代码暴露所有权实例）——因此用
+/// `#[implement]` 只暴露 `&self`（gen.rs：不向安全代码暴露所有权实例），因此用
 /// `Arc<Mutex<WatcherState>>` 内部可变性；spawn 线程 clone `config_path`/
-/// `mutex` 的 Arc 移入（'static），线程内调 `hot_reload_impl`（无需持有 apo）。
+/// `mutex` 的 Arc 以 'static 生命周期传入，线程内调 `hot_reload_impl`（持 mutex 即够）。
 pub(crate) fn start_watcher(apo: &ApoObject_Impl) -> Result<()> {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Threading::{CreateEventW, SetEvent};
@@ -73,7 +73,7 @@ pub(crate) fn start_watcher(apo: &ApoObject_Impl) -> Result<()> {
         // SAFETY: shutdown_event 由本函数上方的 CreateEventW 创建，且此刻尚未交给
         // watcher 线程（启动失败路径），因此本处是唯一持有者，置位合法。
         let _ = unsafe { SetEvent(shutdown_event) };
-        // SAFETY: 同上——关闭的是本函数自己创建、尚未移交的句柄，且只关闭一次。
+        // SAFETY: 句柄由本函数创建且尚未移交，作用域内只关闭一次。
         let _ = unsafe { CloseHandle(shutdown_event) };
         log::warn!("start_watcher: watch dir unavailable — config hot-reload disabled");
         return Ok(());
@@ -97,13 +97,13 @@ pub(crate) fn start_watcher(apo: &ApoObject_Impl) -> Result<()> {
 
     // 4. 记录 watcher 运行时状态（&self 可写：Arc<Mutex> 内部可变性）。
     //    watcher 已 move 进线程（循环消费）；线程退出时 watcher Drop 自动关闭
-    //    notify_handle（FindCloseChangeNotification）——stop 只需 SetEvent + join。
+    //    notify_handle（FindCloseChangeNotification），stop 只需 SetEvent + join。
     st.shutdown_event = Some(shutdown_event);
     st.thread = Some(handle);
     Ok(())
 }
 
-/// 停止配置监控线程（object 7.1.10， 外部驱动模型）。
+/// 停止配置监控线程（外部驱动模型）。
 ///
 /// 1. SetEvent(shutdown_event) → wait_and_handle 返回 false → 线程循环退出
 /// 2. join(watcher_thread) → 确保线程已退出（无泄漏）
@@ -134,21 +134,21 @@ pub(crate) fn stop_watcher(apo: &ApoObject_Impl) {
 
     // 3. 释放事件句柄。
     if let Some(evt) = evt {
-        // Safety: 事件句柄由 start_watcher 创建且有效（此处唯一持有者，关闭后不再使用）。
+        // Safety: 事件句柄由 start_watcher 创建且有效（此处唯一持有者，关闭后失效）。
         let _ = unsafe { CloseHandle(evt) };
     }
 }
 
-/// 热重载实现（object 7.1.18， 六步）。
+/// 热重载实现（六步）。
 pub(crate) fn hot_reload_impl(
     config_path: &Arc<Mutex<String>>,
     inner: &Arc<Mutex<ApoObjectInner>>,
     clsid: GUID,
     obj_ptr: usize,
 ) {
-    // RT-safety 契约（规范 4.7）：本函数取 Mutex、做文件 I/O、分配内存，
+    // RT-safety 契约：本函数取 Mutex、做文件 I/O、分配内存，
     // **绝不允许**在实时线程上执行（会造成爆音/死锁）。它由 watcher 后台线程调用，
-    // 该线程与 RT 线程并发——用 thread-local 上下文断言二者不会串。
+    // 该线程与 RT 线程并发，用 thread-local 上下文断言二者不会串。
     rt_require_non_rt!("hot_reload_impl");
 
     // 1. 阻塞式（短锁检查，不构建新链）。
@@ -257,7 +257,7 @@ pub(crate) fn hot_reload_impl(
     ));
     guard.active_spec = new_spec;
     let filter_count = guard.current_chain.filter_count();
-    // 临时 RT 转储（诊断）：热重载应用含滤波器的新链时也开启采集——
+    // 临时 RT 转储（诊断）：热重载应用含滤波器的新链时也开启采集，
     // 用户“播放中加 PEQ”的电流现场发生在 hot reload 路径，Lock 时未必命中。
     if filter_count > 0 && guard.rt_dump.is_none() {
         guard.rt_dump = rt_dump_open(guard.pipeline_context.sample_rate);

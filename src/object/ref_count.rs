@@ -1,4 +1,4 @@
-//! object/ref_count.rs — INST_COUNT 原子计数（规范 7.4）
+//! object/ref_count.rs — INST_COUNT 原子计数
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -20,7 +20,7 @@ pub fn decrement() -> u32 {
     let mut prev = INST_COUNT.load(Ordering::SeqCst);
     loop {
         if prev == 0 {
-            // 并行测试 reset 交错时保护：计数已为 0，不再下溢为 u32::MAX。
+            // 并行测试 reset 交错时保护：计数已为 0，不会下溢为 u32::MAX。
             return 0;
         }
         match INST_COUNT.compare_exchange(prev, prev - 1, Ordering::SeqCst, Ordering::SeqCst) {
@@ -47,7 +47,7 @@ pub fn is_zero() -> bool {
 /// 读写；这些用例各自先 `reset_for_test()` 再断言精确值。并行执行时一个用例的 reset
 /// 会清掉另一个刚刚建立的计数，产生低频假失败（`left == right` 不匹配）。
 ///
-/// 因此锁必须放在**共享位置**（本模块）而非各测试模块内——放在各自模块里，
+/// 锁必须放在**共享位置**（本模块），放在各自测试模块里会留下跨模块竞态。
 /// 跨模块的用例之间依然会互相干扰。
 ///
 /// 用法：任何读写 `INST_COUNT` / `LOCK_COUNT` 的测试，第一条语句取此锁。

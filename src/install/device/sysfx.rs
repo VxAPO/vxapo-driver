@@ -11,7 +11,7 @@
 //!
 //! 本模块负责：
 //! 1. 按端点设备实例 + 节点类型定位对应的 `MSFX\N` 模板；
-//! 2. 把微软 StreamEffectClsid 替换为 VxAPO PreMix，并删除 ModeEffectClsid
+//! 2. 将微软 StreamEffectClsid 指向 VxAPO PreMix，并清除 ModeEffectClsid
 //!    （避免 VxAPO PostMix 与微软 MFX/EFX 重复处理）；
 //! 3. 在 VxAPO 安装信息区保存原始值，卸载时恢复微软默认效果。
 
@@ -68,7 +68,7 @@ pub const SYSFX_BACKUP_VALUE: &str = "SysFxBackups";
 
 /// 对某个注册表值的一次接管/恢复变更。
 ///
-/// - `original`：变更前的 REG_SZ 值（None 表示原本不存在）。
+/// - `original`：变更前的 REG_SZ 值（None 表示该值当时不存在）。
 /// - `target`：变更后的值（None 表示删除该值）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SysFxChange {
@@ -82,9 +82,9 @@ pub struct SysFxChange {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SysFxBackup {
     pub key_path: String,
-    /// `PKEY_FX_StreamEffectClsid` 原始值；None = 原本不存在。
+    /// `PKEY_FX_StreamEffectClsid` 原始值；None 表示该值当时不存在。
     pub stream: Option<String>,
-    /// `PKEY_FX_ModeEffectClsid` 原始值；None = 原本不存在。
+    /// `PKEY_FX_ModeEffectClsid` 原始值；None 表示该值当时不存在。
     pub mode: Option<String>,
 }
 
@@ -122,7 +122,7 @@ pub fn find_msfx_entries(device_id: Option<&str>, node_type: Option<&str>) -> Re
 
     // 快速路径：DeviceClasses 实例键名 = `##?#{归一化设备ID}#{KS类GUID}`
     // （USB 等标准设备，大小写不敏感）。直接构造候选路径，把「首次切换到
-    // 新端点时 Initialize 的数百次注册表打开」降为几次——全树自愈扫描会阻塞
+    // 新端点时 Initialize 的数百次注册表打开」降为几次，全树自愈扫描会阻塞
     // 音频服务控制线程，导致切换设备后首秒音频断续。
     for class_guid in [KS_RENDER_CLASS, KS_AUDIO_CLASS] {
         let candidates = [
@@ -201,7 +201,7 @@ fn collect_msfx_from_instance(
 
 /// 计算接管 `MSFX\N` 模板所需的注册表变更。
 ///
-/// - 默认/EFX 模式：把 `,5` 换成 VxAPO PreMix，删除 `,6`（微软 MFX 不再加载）；
+/// - 默认/EFX 模式：`,5` 指向 VxAPO PreMix，清除 `,6`（微软 MFX 因此不参与）；
 /// - SfxMfx 模式：把 `,5` 换成 VxAPO PreMix，`,6` 换成 VxAPO PostMix。
 pub fn plan_msfx_takeover(
     paths: &[String],
@@ -474,9 +474,9 @@ pub fn is_vxapo_clsid(v: &str) -> bool {
 /// 单个 `MSFX\N` 条目的运行期自愈动作（纯决策，可单测）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HealAction {
-    /// 无需变更。
+    /// 保持原样。
     Noop,
-    /// 把微软 StreamEffect 替换为 VxAPO PreMix，并删除微软 ModeEffect。
+    /// 将微软 StreamEffect 指向 VxAPO PreMix，并清除微软 ModeEffect。
     ReplaceStreamDeleteMode,
     /// 只删除微软 ModeEffect（StreamEffect 已是 VxAPO 或第三方）。
     DeleteModeOnly,
@@ -484,7 +484,7 @@ pub enum HealAction {
 
 /// 判断单个 `MSFX\N` 条目是否需要运行期接管。
 ///
-/// 铁律：**只动微软 CAPX**——stream 是微软 CAPX → 替换为 VxAPO PreMix；
+/// 铁律：**只动微软 CAPX**。stream 是微软 CAPX 时指向 VxAPO PreMix；
 /// mode 是微软 CAPX → 删除；含 WMALFX 上下文但值缺失也视为微软条目。
 /// 第三方 APO 一律不动。
 pub fn msfx_heal_action(stream: Option<&str>, mode: Option<&str>, has_context: bool) -> HealAction {
@@ -507,7 +507,7 @@ pub fn msfx_heal_action(stream: Option<&str>, mode: Option<&str>, has_context: b
 /// 本函数在本 DLL 被加载（`Initialize`，控制线程）时调用：
 /// - 仅当端点 FxProperties 已装 VxAPO（本 DLL 管理该端点）才动作；
 /// - 只替换/删除微软 CAPX CLSID，绝不覆盖第三方 APO；
-/// - 与安装 Step 7 对齐，同时删除禁用增强链的值，保证接管生效；
+/// - 与安装流程的增强链处理保持一致，同时删除禁用增强链的值，保证接管生效；
 /// - 幂等：无微软条目时零写入；失败仅返回 Err，调用方降级日志。
 pub fn ensure_takeover_for_endpoint(endpoint_path: &str) -> Result<()> {
     // 1. 端点必须由 VxAPO 管理（任一槽位含 VxAPO CLSID）。
@@ -525,7 +525,7 @@ pub fn ensure_takeover_for_endpoint(endpoint_path: &str) -> Result<()> {
         return Ok(());
     }
 
-    // 1b. 强制启用增强链（与 install Step 7 对齐：删除 DisableEnhancements /
+    // 1b. 强制启用增强链（与安装流程一致：删除 DisableEnhancements /
     //     PKEY_AudioEndpoint_Disable_SysFx），否则接管了模板也可能整链被禁用。
     //     该动作廉价且必须，不参与扫描缓存。
     if let Ok(fx_write) = RegKey::open_for_write(HKEY_LOCAL_MACHINE, &fx_path) {
@@ -536,7 +536,7 @@ pub fn ensure_takeover_for_endpoint(endpoint_path: &str) -> Result<()> {
     // 1c. MSFX 模板扫描缓存：`find_msfx_entries` 要遍历 DeviceClasses
     //     两个 KS 类下全部实例，成本不低；而设置页/多流启动可能高频实例化本 APO
     //     （每次 Initialize 都会走到这里）。自愈是“设备重新枚举后兜底”，30 秒
-    //     粒度完全足够——命中缓存直接跳过扫描，避免拖慢音频服务/设置页。
+    //     粒度完全足够：命中缓存直接跳过扫描，避免拖慢音频服务/设置页。
     {
         static LAST_SCAN: Lazy<Mutex<HashMap<String, Instant>>> =
             Lazy::new(|| Mutex::new(HashMap::new()));

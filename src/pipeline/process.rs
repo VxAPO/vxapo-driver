@@ -1,4 +1,4 @@
-//! pipeline/process.rs — APOProcess 调度 + 桥接函数 + 错误策略（规范 4.6）
+//! pipeline/process.rs — APOProcess 调度 + 桥接函数 + 错误策略
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -52,7 +52,7 @@ impl Default for ProcessStatistics {
 /// 覆盖式旁路复制：`dst[i] = src[i]`（memmove 语义，允许 in-place 重叠）+ 尾部清零。
 ///
 /// 三处兜底共用（错误恢复 / 缓冲不就绪 / 过渡旁通）：输入输出可能是同一块
-/// in-place 缓冲，不能用 `copy_from_slice`（重叠 UB）；逐元素拷贝等价 memmove。
+/// in-place 缓冲，`copy_from_slice` 在重叠时是 UB；逐元素拷贝等价 memmove。
 pub(crate) fn bypass_copy(src: &[f32], dst: &mut [f32]) {
     let copy_len = src.len().min(dst.len());
     #[allow(clippy::manual_memcpy)]
@@ -112,7 +112,7 @@ pub fn process_chain_interleaved(
     Ok(())
 }
 
-/// APOProcess 正常模式的完整处理流程（规范 4.6）。
+/// APOProcess 正常模式的完整处理流程。
 pub fn process_audio(
     input_props: &[APO_CONNECTION_PROPERTY],
     output_props: &mut [APO_CONNECTION_PROPERTY],
@@ -123,7 +123,7 @@ pub fn process_audio(
 ) -> Result<()> {
     let in_ch = params.input_channels as usize;
     let out_ch = params.output_channels as usize;
-    // （审查 #12）：切片长度由 valid_frame_count 生成时，防御检查恒真——
+    // （审查 #12）：切片长度由 valid_frame_count 生成时，防御检查恒真，
     // 必须先 clamp 到 max_frame_count 再构造切片，引擎违约时以截断代替越界。
     let frames = params.valid_frame_count.min(params.max_frame_count);
 
@@ -144,7 +144,7 @@ pub fn process_audio(
             BufferAction::Process => {}
         }
 
-        // BUFFER_SILENT 标志是权威的——“内容无效，勿读”。
+        // BUFFER_SILENT 标志是权威的："内容无效，勿读"。
         // 引擎（如浏览器音效菜单切换）会复用上一帧缓冲，SILENT 标志下里面
         // 残留的可能是我们自己上一帧的输出；若按有效数据处理会形成
         // “输出→下一帧输入”的自我反馈爆音（日志实证 in_peak≈30 @ in_flags=2）。
@@ -154,7 +154,7 @@ pub fn process_audio(
         // 满足 as_slice/as_slice_mut 的“至少 total_samples() 个 f32”前提；
         // 输入输出分别来自不同的 CONNECTION_PROPERTY，不构成别名。
         let input_slice = unsafe { input_info.as_slice() };
-        // SAFETY: 同上（输出侧）；&mut output_info 保证对这段输出的独占访问。
+        // SAFETY: &mut output_info 保证对这段输出的独占访问，与其他借用不重叠。
         let output_slice = unsafe { output_info.as_slice_mut() };
 
         // 防御（多流崩溃根因）：引擎传入的帧数偶尔会超过按
@@ -181,7 +181,7 @@ pub fn process_audio(
                 stats,
             );
             output_prop.u32BufferFlags = BUFFER_VALID;
-            // 不能谎报帧数：输出缓冲装不下 frames 时，只报实际写入的帧数。
+            // 帧数须如实上报：输出缓冲装不下 frames 时，只报实际写入的帧数。
             output_prop.u32ValidFrameCount = (copy_len / out_ch.max(1)) as u32;
             continue;
         }
@@ -210,7 +210,7 @@ pub fn process_audio(
         // Step 4: DSP 处理（先取长度避免借用冲突）
         let active_ch = out_ch.min(temp_buffers.len());
 
-        // 空链快路径——去交织缓冲原样即输出，跳过链遍历。
+        // 空链快路径：去交织缓冲原样即输出，跳过链遍历。
         let result = if chain.is_empty() {
             // 空链：temp_buffers 已是输入（deinterleave 写入），无操作即通过。
             Ok(())
@@ -251,7 +251,7 @@ pub fn process_audio(
         } else {
             output_prop.u32BufferFlags = BUFFER_VALID;
         }
-        // EAPO:482 对齐：显式设置输出帧数（APO 契约要求 APO 写回）——
+        // EAPO:482 对齐：显式设置输出帧数（APO 契约要求 APO 写回），
         // 缺失 → 引擎判输出无效 → 完全无声（实测 audiodg 加载但无声根因）。
         output_prop.u32ValidFrameCount = frames as u32;
     }
@@ -345,7 +345,7 @@ mod tests {
     }
 
     /// 回归（审查 #12）：引擎违约给出超过 max_frame_count 的帧数时，
-    /// 必须先 clamp 再处理——不得在切片构造处越界，输出帧数按实际写入上报。
+    /// 先 clamp 再处理，切片构造处不越界，输出帧数按实际写入上报。
     #[test]
     fn process_audio_clamps_frames_to_max_frame_count() {
         let mut chain = Chain::new();

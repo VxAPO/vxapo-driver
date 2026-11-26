@@ -1,22 +1,17 @@
 //! pipeline/dsp/transition.rs — 过渡混合
 //!
-//! 配置热重载时，旧配置（`current_chain`）与新配置（`next_chain`）之间
-//! 需要平滑过渡，避免音频断裂（pop/click）。
-//!
-//! 使用升余弦（raised cosine）混合因子：
+//! 配置热重载时在旧链（`current_chain`）与新链（`next_chain`）之间平滑过渡，
+//! 避免音频断裂（pop/click）。混合因子为升余弦：
 //!
 //! ```text
 //! raised_cosine(counter, length) = 0.5 *(1.0 - cos(PI * counter / length))
 //! ```
 //!
-//! - `counter = 0` → factor = 0.0（100% 旧配置）
-//! - `counter = length` → factor = 1.0（100% 新配置）
-//! - 中间过程平滑过渡，无突变
+//! `counter = 0` 得 0.0（纯旧链），`counter = length` 得 1.0（纯新链）。
+//! `counter >= length` 时直接返回 1.0，规避浮点精度问题。
 //!
-//! 混合函数使用裸指针签名，避免借用检查器在热路径中引入开销。
-//! `counter >= length` 时直接返回 1.0，避免浮点精度问题。
-//!
-//! 此模块运行在实时音频线程中，纯数值计算，无堆分配。
+//! 混合函数用裸指针签名，避开借用检查在热路径上的开销。
+//! 本模块运行在实时音频线程，纯数值计算，无堆分配。
 
 // ══════════════════════════════════════════════════════════════════════════════
 // 升余弦混合因子
@@ -350,7 +345,7 @@ mod tests {
         let new = [10.0f32, 20.0, 30.0, 40.0];
         let mut output = vec![0.0f32; 4];
 
-        // SAFETY: 同前——长度匹配（len=4）、输入输出不别名。
+        // SAFETY: 长度匹配（len=4），输入输出缓冲区不重叠。
         unsafe {
             mix_buffers(old.as_ptr(), new.as_ptr(), output.as_mut_ptr(), 4, 1.0);
         }
@@ -365,7 +360,7 @@ mod tests {
         let new = [2.0f32, 4.0, 6.0, 8.0];
         let mut output = vec![0.0f32; 4];
 
-        // SAFETY: 同前——长度匹配（len=4）、输入输出不别名。
+        // SAFETY: 长度匹配（len=4），输入输出缓冲区不重叠。
         unsafe {
             mix_buffers(old.as_ptr(), new.as_ptr(), output.as_mut_ptr(), 4, 0.5);
         }

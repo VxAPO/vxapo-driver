@@ -1,4 +1,4 @@
-//! install/device/endpoint.rs — 音频端点状态查询（规范 5.1）
+//! install/device/endpoint.rs — 音频端点状态查询
 //!
 //! 查询 Windows 音频端点的设备 ID、友好名称与连接状态。只读。
 
@@ -79,7 +79,7 @@ pub fn query_endpoint(endpoint_key: &RegKey) -> Result<Option<EndpointInfo>> {
 
     // MMDevices 端点键：业务数据（设备 ID/友好名/端点 GUID）在 Properties 子键
     // （PKEY_* 值名），顶层仅 DeviceState。旧实现读顶层 "Device"/"FriendlyName"
-    // 失败即返回 None，导致所有端点被丢弃——修正为读 Properties + 字段缺失不丢端点。
+    // 失败即返回 None 会丢弃所有端点。改为读 Properties，字段缺失不丢端点。
     let properties = endpoint_key.open_sub_key("Properties").ok();
 
     // ── 设备 ID ───────────────────────────────────────────────────────────
@@ -140,7 +140,7 @@ pub fn query_endpoint(endpoint_key: &RegKey) -> Result<Option<EndpointInfo>> {
 /// - 注册表键本身不携带"来自 Render 还是 Capture"信息，`query_endpoint` 只拿到键，
 ///   故这里恒返回缺省 `Render`；
 /// - 真实流向由 `info.rs::enumerate_devices` 在按根遍历时用 `flow_for_root` 回填
-///   （不回填时采集端点的 flow 也会是 Render——旧注释声称"由 info.rs 覆盖"，此前并未实现）。
+///   （不回填时采集端点的 flow 也会是 Render，info.rs 并未覆盖）。
 fn detect_flow(_endpoint_key: &RegKey) -> Flow {
     Flow::Render
 }

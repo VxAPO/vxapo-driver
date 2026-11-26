@@ -76,7 +76,7 @@ pub struct StaleInstall {
     pub target_guid: Option<String>,
     pub target_name: Option<String>,
     pub target_state: String,
-    /// **可自动修复**（App 启动时无需询问即可执行 `stale migrate`）：
+    /// **可自动修复**（App 启动时直接执行 `stale migrate`）：
     /// 目标唯一命中（非歧义）+ 旧记录有**有意义**的配置（>64B）+ 目标目录**没有**
     /// 有意义的配置（缺失或仍是 APO 写的默认占位）。
     ///
@@ -101,7 +101,7 @@ pub struct MigrationReport {
 
 /// 迁移修复回调：构造并写入目标端点的安装配置。
 ///
-/// 参数 `(device_guid, device_name, install_mode)`。实现由 selector 层提供——
+/// 参数 `(device_guid, device_name, install_mode)`。实现由 selector 层提供，
 /// `InstallConfig` / `write_install_config` 属 selector，不下沉到 device 层。
 pub type RepairInstallFn<'a> = &'a dyn Fn(&str, &str, InstallMode) -> Result<()>;
 

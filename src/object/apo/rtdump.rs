@@ -80,7 +80,7 @@ pub(crate) unsafe fn rt_dump_push(
             0.0
         };
         let ir = if in_ch >= 2 {
-            // SAFETY: 同上——仅当 in_ch >= 2 时访问 in_base + 1，仍在该缓冲范围内。
+            // SAFETY: 仅当 in_ch >= 2 时访问 in_base + 1，索引仍在该缓冲范围内。
             unsafe { *in_ptr.add(in_base + 1) }
         } else {
             0.0

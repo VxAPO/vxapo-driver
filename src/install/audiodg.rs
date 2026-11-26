@@ -1,4 +1,4 @@
-//! install/audiodg.rs — DisableProtectedAudioDG 检查与修复（规范 5.6）
+//! install/audiodg.rs — DisableProtectedAudioDG 检查与修复
 //!
 //! 保护模式阻止第三方 APO 加载。通过注册表
 //! `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Audio` 下的
@@ -53,7 +53,7 @@ pub(crate) fn disable() -> Result<()> {
 /// 由 object/apo.rs LockForProcess 调用。
 pub(crate) fn ensure_can_load() -> Result<()> {
     // 进程内缓存：设置页/多流会瞬间调用大量 LockForProcess；该值安装后
-    // 已是 1（uninstall 会重启音频服务/进程），首查成功后无需反复读注册表。
+    // 已是 1（uninstall 会重启音频服务/进程），首查成功即缓存结果。
     use std::sync::atomic::{AtomicBool, Ordering};
     static DISABLED: AtomicBool = AtomicBool::new(false);
     if DISABLED.load(Ordering::Relaxed) {
@@ -71,7 +71,7 @@ pub(crate) fn ensure_can_load() -> Result<()> {
 /// 停止 Windows 音频服务（只停不启，uninstall 前置用）。
 ///
 /// 写/删端点 `FxProperties` 值只需要句柄具备 `KEY_SET_VALUE`（`RegKey::open_for_write`
-/// 即是），与 audiodg 是否持有点端无关——在活动音频流上删除槽位值同样成功；
+/// 即是），与 audiodg 是否持有点端无关，在活动音频流上删除槽位值同样成功；
 /// ACCESS_DENIED 的成因是句柄权限不足（`SAM_ALL` 含未授予的 CreateSubKey 位、
 /// 或只读句柄打开），不是音频栈加锁。
 ///
@@ -123,7 +123,7 @@ pub fn stop_audio_service() -> Result<()> {
         .map_err(|e| VxApoError::internal(format!("QueryServiceStatus(AudioSrv) failed: {e}")))?;
 
     if status.dwCurrentState == SERVICE_RUNNING {
-        // SAFETY: 同上——svc 有效，status 可写，SERVICE_CONTROL_STOP 为合法控制码。
+        // SAFETY: svc 是有效句柄，status 为本地可写结构，SERVICE_CONTROL_STOP 是合法控制码。
         unsafe { ControlService(svc, SERVICE_CONTROL_STOP, &mut status) }.map_err(|e| {
             VxApoError::internal(format!("ControlService(AudioSrv STOP) failed: {e}"))
         })?;
@@ -188,7 +188,7 @@ pub fn ensure_audio_service_running() -> Result<()> {
         return Ok(());
     }
 
-    // SAFETY: svc 有效；None 表示无需额外参数数组，StartServiceW 允许该形式。
+    // SAFETY: svc 有效；None 表示空参数数组，StartServiceW 允许该形式。
     unsafe { StartServiceW(svc, None) }
         .map_err(|e| VxApoError::internal(format!("StartServiceW(AudioSrv) failed: {e}")))?;
     log::info!("AudioSrv started (ensure running)");
@@ -197,9 +197,9 @@ pub fn ensure_audio_service_running() -> Result<()> {
 
 /// 等待 `audiodg.exe` 全部退出（**事件驱动**，不盲等固定时长）。
 ///
-/// 用途：停服/`taskkill` 之后确认模块映像已释放——audiodg 不退出时
+/// 用途：停服/`taskkill` 之后确认模块映像已释放，audiodg 不退出时
 /// `vxapo_driver.dll` 仍被占用，紧随其后的重装/换 DLL 会覆盖失败。
-/// **注意**：槽位值的写/删不需要这步（只需 `KEY_SET_VALUE` 句柄，活动流上删值
+/// **注意**：槽位值的写/删跳过这步（只需 `KEY_SET_VALUE` 句柄，活动流上删值
 /// 同样成功）；这里只解决文件/模块占用。
 ///
 /// 实现：Toolhelp 快照取 `audiodg.exe` 的 PID → `OpenProcess(SYNCHRONIZE)` →
@@ -232,7 +232,7 @@ pub fn wait_for_audiodg_exit(timeout_ms: u32) -> bool {
             // SAFETY: 句柄由本函数独占，等待结束后关闭。
             let _ = unsafe { CloseHandle(handle) };
             if waited != WAIT_OBJECT_0 {
-                // 超时/异常：不再空转，按当前快照判定。
+                // 超时/异常：结束空转，按当前快照判定。
                 return audiodg_pids().is_empty();
             }
         }
@@ -286,7 +286,7 @@ fn audiodg_pids() -> Vec<u32> {
 /// 停止 AudioSrv 及其活动依赖服务（EAPO ServiceHelper::restartService 对齐）。
 ///
 /// 顺序：先枚举 AudioSrv 的活动依赖服务（如 AudioEndpointBuilder）逐个停止并
-/// 轮询到 STOPPED，再停止 AudioSrv 并轮询——SCM 不允许在依赖服务运行时停止
+/// 轮询到 STOPPED，再停止 AudioSrv 并轮询：SCM 不允许在依赖服务运行时停止
 /// 父服务（ERROR_DEPENDENT_SERVICES_RUNNING），必须先停依赖。
 pub fn stop_audio_service_with_dependents(stop_timeout_secs: u32) -> Result<()> {
     use windows::Win32::System::Services::{
@@ -506,11 +506,11 @@ fn start_service_and_wait(svc: SC_HANDLE, name: &str, timeout_secs: u32) -> Resu
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs as u64);
     let mut next_retry = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
-        // StartServiceW 对“已启动/启动中”可能返回 ERROR_SERVICE_ALREADY_RUNNING——
+        // StartServiceW 对"已启动/启动中"可能返回 ERROR_SERVICE_ALREADY_RUNNING，
         // 忽略错误，继续轮询状态。
         // SAFETY: svc 有效；None 表示无额外参数数组。
         let _ = unsafe { StartServiceW(svc, None) };
-        // SAFETY: 同上轮询——svc 有效，status 为本地可写 POD。
+        // SAFETY: svc 是有效句柄，status 为本地可写 POD 结构。
         unsafe { QueryServiceStatus(svc, &mut status) }
             .map_err(|e| VxApoError::internal(format!("QueryServiceStatus({name}) failed: {e}")))?;
         if status.dwCurrentState == SERVICE_RUNNING {
@@ -523,7 +523,7 @@ fn start_service_and_wait(svc: SC_HANDLE, name: &str, timeout_secs: u32) -> Resu
             )));
         }
         if now > next_retry {
-            // SAFETY: svc 有效；重试语义同上（已启动/启动中会返回错误，忽略即可）。
+            // SAFETY: svc 是有效句柄；已启动或启动中会返回错误，忽略即可。
             let _ = unsafe { StartServiceW(svc, None) };
             next_retry = now + std::time::Duration::from_secs(5);
         }

@@ -1,4 +1,4 @@
-//! object/apo.rs — ApoObject 核心（规范 7.1，按 windows-rs 0.62.2 _Impl trait 实现）
+//! object/apo.rs — ApoObject 核心，按 windows-rs 0.62.2 _Impl trait 实现
 //! 模块入口：COM 接口薄转发，纯逻辑子模块见 `object/apo/`。
 
 pub mod aggregate;
@@ -56,12 +56,12 @@ pub struct ApoObject {
     /// Arc<Mutex>：spawn 线程可 clone（hot_reload 独立访问）。
     pub(crate) config_path: Arc<Mutex<String>>,
     /// watcher 运行时状态（外部驱动模型）：Lock 末尾启动 / Unlock 停止。
-    /// Arc<Mutex>：&self 可写（#[implement] 无 &mut Foo）；spawn 可 clone 移入线程。
+    /// Arc<Mutex>：&self 可写（#[implement] 无 &mut Foo）；spawn 时 clone 后传入线程。
     watcher_state: Arc<Mutex<WatcherState>>,
-    /// 子 APO（object 7.1.3）：Initialize 创建，失败降级 None。
+    /// 子 APO：Initialize 创建，失败降级 None。
     /// Arc<Mutex>：&self 可写 + 控制线程（Initialize/Lock/Unlock）持有；
     /// RT 路径 APOProcess 锁 inner 前短锁读取（引擎保证不重叠，无实际阻塞）。
-    /// 语义等价规范 7.1.3 的字段（Arc Mutex WatcherState 先例）。
+    /// 与 WatcherState 先例同构的字段（Arc Mutex 持有）。
     pub(crate) child_apo: Arc<Mutex<Option<ChildApo>>>,
 }
 
@@ -102,7 +102,7 @@ impl Drop for ApoObject {
 // ═══ IAudioProcessingObject 实现（windows-rs _Impl trait 签名 → 子模块转发） ═══
 impl IAudioProcessingObject_Impl for ApoObject_Impl {
     fn Reset(&self) -> Result<()> {
-        // 控制型 COM 入口统一 catch_unwind——内部 mutex 中毒/format!
+        // 控制型 COM 入口统一 catch_unwind，覆盖内部 mutex 中毒与 format!
         // 等 panic 不得跨 extern "system" 边界 unwind（release panic=abort 时为空操作）。
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| process::reset(self)))
             .unwrap_or_else(|_| Err(windows::core::Error::from(E_FAIL)))
@@ -198,7 +198,7 @@ impl IAudioProcessingObjectConfiguration_Impl for ApoObject_Impl {
 
 // SAFETY: 引擎保证同一 ApoObject 的 COM 方法不重叠调用；跨线程访问仅经
 // `Arc<Mutex<...>>` / `AtomicU32` / `StateCell`（内部同步），`#[implement]`
-// 对象生命周期由 COM 引用计数管理（规范 7.1 原文语义）。
+// 对象生命周期由 COM 引用计数管理。
 unsafe impl Send for ApoObject {}
 // SAFETY: 内部可变状态全部经由 `Arc<Mutex<...>>` / `AtomicU32` / `StateCell` 同步，
 // &self 接口不暴露无同步的可变访问；COM 引用计数保证对象在共享期内不被释放。
@@ -246,7 +246,7 @@ mod tests {
     #[test]
     fn config_path_custom_guid_dir() {
         // 有明确端点 GUID（用模拟 IPropertyStore 成本高，此处用 default GUID 走不到
-        // Real IPropertyStore——改为验证：手动构造 pAPOSystemEffectsProperties 为 None
+        // Real IPropertyStore 的验证方式：手动构造 pAPOSystemEffectsProperties 为 None
         // 时仍 `_default`。GUID 路径分支由 extract_endpoint_guid（真实环境）覆盖。
         // 这里验证 `_default` 兜底 + 目录创建 + 文件写入的完整链路。
         let root = std::env::temp_dir().join("vxapo_apo_test2").join("cfg");

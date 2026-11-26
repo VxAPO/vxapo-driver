@@ -48,7 +48,7 @@ pub struct FileEffect {
     #[serde(default)]
     pub channels: Option<Vec<String>>,
 
-    // —— 各效果器参数（按 type 取用；不适用字段视为错误）——
+    // 各效果器参数（按 type 取用；不适用字段视为错误）
     #[serde(default)]
     pub gain_db: Option<f32>,
     #[serde(default)]

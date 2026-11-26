@@ -14,7 +14,7 @@ pub(super) enum RollbackAction {
         root: windows::Win32::System::Registry::HKEY,
         path: String,
     },
-    /// 恢复指定值（原名 + 备份 GUID 字符串——槽位必须写 REG_SZ，
+    /// 恢复指定值（原名 + 备份 GUID 字符串，槽位必须写 REG_SZ，
     /// 见 `write_apo_slot` 的 REG_SZ 实证说明）。
     RestoreValue {
         key_path: String,
@@ -140,7 +140,7 @@ pub fn write_install_config(
     // `HKLM\SOFTWARE\VxAPO\Child APOs\{deviceGuid}\{PreMixChild|PostMixChild}`。
     // 与运行期 `object/child.rs` / `install/device/slots::read_child_apo_guid`
     // 读取路径一致（旧实现写 `FxProperties\childGuid` + 建 `ChildApoKeys`
-    // 子键——运行期无人读，且 FxProperties ACL 不给管理员 CreateSubKey）。
+    // 子键，运行期无人读，且 FxProperties ACL 不给管理员 CreateSubKey）。
     // capture 不装 PostMix → childPostMix 无意义，强制 None。
 
     let child_postmix = if is_capture { None } else { original_postmix };
@@ -269,20 +269,20 @@ pub fn install_endpoint(
 ///
 /// 1. **定位 FxProperties**（不存在 = 无安装，直接返回）。
 /// 2. **删 VxAPO 的 CLSID**：遍历 5 槽位，仅当槽位值 == VxAPO PRE/POST CLSID
-///    才删除该槽位值（别的 APO 的槽位不动——EAPO 重装占回时不受影响）。
+///    才删除该槽位值（别的 APO 的槽位保持不动，EAPO 重装占回时不受影响）。
 /// 3. **看槽位是否为空**：VxAPO 的槽位被删后（NoValue/NoKey）才写回备份；
 ///    若该槽位已被其他 APO 接管（Guid 存在）→ **尊重接管者，不覆盖**。
 ///    （备份在 install 覆盖前写入信息区：槽位名 PreMixSlot/PostMixSlot + 原值。）
 /// 4. **恢复完成后**，再删除 VxAPO 的信息区目录
 ///    `HKLM\SOFTWARE\VxAPO\Child APOs\{deviceGuid}`（含所有备份与 child 记录）。
 /// 5. 清理 FxProperties 上的 VxAPO 配置值（childGuid/allowSilentBuffer/autoAdjust/
-///    version——旧遗留 best-effort）+ DisableEnhancements。
+///    version 遗留项，best-effort）+ DisableEnhancements。
 ///
 /// # 为什么「槽位空才恢复」？
 ///
 /// 实测场景：VxAPO 把 EAPO 弄成子 APO 后，另一软件又覆盖了父 APO 槽位。
 /// 此时卸载：父槽位归接管软件（不删不覆盖），EAPO 作为旧子 APO 的恢复只发生在
-/// 「VxAPO 槽位被我们删空了」之后——绝不覆盖任何现存 APO 的所有权。
+/// 「VxAPO 槽位被我们删空了」之后，保持任何现存 APO 的所有权。
 pub fn uninstall_endpoint(device_guid: &str) -> Result<()> {
     let endpoint_path = find_endpoint_path(device_guid)?;
     let fx_path = format!("{}\\{}", endpoint_path, FX_PROPERTIES_KEY);
@@ -302,14 +302,14 @@ pub fn uninstall_endpoint(device_guid: &str) -> Result<()> {
     // 加载、audiodg 持有点端时删槽位值同样成功）。真正的理由：
     // ① 释放 DLL 模块映像（audiodg 不退出则 vxapo_driver.dll 仍被占用，随后的
     //    重装/换 DLL 覆盖会失败；NSIS installer-hooks 亦为此停服务）；
-    // ② 让本流程末尾的端点重启（pnputil /restart-device）立刻生效——引擎会缓存
+    // ② 让本流程末尾的端点重启（pnputil /restart-device）立刻生效：引擎会缓存
     //    端点 APO 链。
     if let Err(e) = crate::install::audiodg::stop_audio_service() {
         log::warn!("uninstall: 停止音频服务失败（删槽位本身不受影响，仅影响变更生效时机）：{e}");
     }
 
     // ── 删除 VxAPO CLSID ──────────────────────────────────────────────────
-    // 注意：**不能**用 read_all_slots(&fx_key)——它期望端点根键（内部再 open
+    // 注意：read_all_slots(&fx_key) 不适用：它期望端点根键（内部再 open
     // FxProperties 子键）；此处 fx_key 已是 FxProperties 键，会拿不到槽位
     // （实测：uninstall 后 slot 仍残留 VxAPO CLSID）。改用
     // read_slot_value 直接在 fx_key 上读槽位值（REG_SZ/REG_BINARY 兼容）。
@@ -317,7 +317,7 @@ pub fn uninstall_endpoint(device_guid: &str) -> Result<()> {
     // 删值失败**不是**"端点被占用/被锁"：写/删 `FxProperties` 值只需要句柄具备
     // `KEY_SET_VALUE`（`open_for_write` 即是），在活动音频流上同样成功。
     // ACCESS_DENIED 的成因是句柄权限不足（`SAM_ALL` 含未授予的 CreateSubKey 位、
-    // 或只读句柄打开）——「第一次删信息区成功但槽位值残留」即由此而来。
+    // 或只读句柄打开），「第一次删信息区成功但槽位值残留」即由此而来。
     // 仍不静默吞错：权限/句柄异常必须暴露给调用方，但失败语义是"写入被拒"，
     // 与音频服务是否运行无关。
 
@@ -347,13 +347,13 @@ pub fn uninstall_endpoint(device_guid: &str) -> Result<()> {
 
     // ── 删除 VxAPO 独立安装信息区（含所有备份）────────────────────
     // **卸载 ≠ 快照恢复**（纠正）：卸载只删 VxAPO 自己的 CLSID，
-    // **不**把 install 时备份的第三方 APO（EAPO）写回父槽位——那是快照 restore
+    // 保留 install 备份的第三方 APO（EAPO）不写回父槽位，那是快照 restore
     // （snapshot_restore）的职责。若卸载时恢复 EAPO，用户卸载 VxAPO 后 EAPO
     // 莫名回到父槽位（错误语义）。
 
     let info_key = format!("{}\\{}", CHILD_APO_PATH_ROOT, device_guid);
     let (root, sub_key) = split_hklm_path(&info_key)?;
-    // （审查 #8 同族）：信息区删除失败必须返回 Err——残留会让下次安装
+    // （审查 #8 同族）：信息区删除失败必须返回 Err，残留会让下次安装
     // 误判为“非全量路径”；delete_tree 对“键不存在”幂等返回 Ok。
     crate::sys::registry::delete_tree(root, sub_key).map_err(|e| {
         VxApoError::internal(format!("卸载失败：删除安装信息区 {info_key} 失败：{e}"))

@@ -32,7 +32,7 @@ pub(crate) fn notify(device_guid: &str, stage: &str, phase: &str) {
     // 残留的 DeviceTestPipeName（CLI 被强杀/看门狗 abort 后未清理）会让每次
     // Initialize 都尝试连接一个不存在的管道。短重试用于吸收服务端多实例
     // 连接间隙的 ERROR_PIPE_BUSY（231）与建图竞态；**整轮重试全部失败后**
-    // 才把该管道名记为失效，本进程生命周期内直接跳过——audiodg 重启即重置。
+    // 才把该管道名记为失效，本进程生命周期内直接跳过，audiodg 重启即重置。
     if dead_pipe_seen(&pipe_name) {
         return;
     }
@@ -56,7 +56,7 @@ pub(crate) fn notify(device_guid: &str, stage: &str, phase: &str) {
     }
     if handle == INVALID_HANDLE_VALUE {
         mark_pipe_dead(&pipe_name);
-        // 限速：同管道名只记一次（后续调用被 dead 缓存短路，不再写盘）。
+        // 限速：同管道名只记一次（后续调用被 dead 缓存短路，跳过写盘）。
         crate::object::apo::config::diag_append(&format!(
             "TESTPIPE connect-fail stage={stage} phase={phase} err={last_err} pipe={pipe_name}"
         ));

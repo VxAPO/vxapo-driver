@@ -1,7 +1,7 @@
 //! object/apo/aggregate.rs — COM 聚合委托外壳
 //!
 //! Windows 音频引擎**强制用聚合模式（pUnkOuter 非空）创建 APO**（探针实证 punkouter_null=false）。
-//! windows-rs 0.62 `#[implement]` 生成的 IUnknown 自包含、**不委托**——引擎聚合创建后
+//! windows-rs 0.62 `#[implement]` 生成的 IUnknown 自包含、**不委托**，引擎聚合创建后
 //! 经外层链 QI(IAudioProcessingObject) 走不到 inner → 弃用对象 → 完全无声。
 //!
 //! 本文件实现 EAPO 聚合语义 + 多接口 offset 布局（EqualizerAPO.cpp / .h）：
@@ -106,7 +106,7 @@ const OFF_RT: usize = 8;
 const OFF_CFG: usize = 16;
 const OFF_ASE: usize = 24;
 /// 非委托 IUnknown 视图（EAPO INonDelegatingUnknown 子对象，offset 32）。
-/// CreateInstance 返回此视图——引擎 QI(IAPO) 走此视图的 NonDelegatingQI。
+/// CreateInstance 返回此视图，引擎 QI(IAPO) 走此视图的 NonDelegatingQI。
 const OFF_ND_UNKNOWN: usize = 32;
 
 // 编译期护栏：偏移常量按 x64（8 字节指针）硬编码，
@@ -125,7 +125,7 @@ pub struct NApo {
     vtbl_ase: *const IapoAseVtbl,
     /// 非委托 IUnknown 视图（offset 32，EAPO INonDelegatingUnknown）。
     /// 槽 0-2 = NonDelegatingQI/AddRef/Release（自维护 + 直接暴露 inner 接口）。
-    /// **CreateInstance 聚合/非聚合统一返回此视图**（EAPO ClassFactory.cpp:73 语义）。
+    /// **CreateInstance 聚合/非聚合统一返回此视图**（EAPO 同语义）。
     vtbl_nondeg_unknown: *const IUnknownVtbl,
     /// 聚合外壳 IUnknown（NULL = 非聚合）。
     p_unk_outer: *mut c_void,
@@ -156,7 +156,7 @@ unsafe fn base_from_this(this: *mut c_void) -> *mut NApo {
     // 不变式（文档化）：RT/CFG/ASE 三个接口视图的 stub 一律先经
     // `base_from_iface` 回退到基址，再进 `na_*`；IAPO 视图 offset 为 0，
     // `this == base`。因此运行时唯一可能走到本函数的“非基址视图”只有
-    // `vtbl_nondeg_unknown`（offset 32）——用 vtable 静态地址唯一性区分。
+    // `vtbl_nondeg_unknown`（offset 32），用 vtable 静态地址唯一性区分。
     // 新增直接以 RT/CFG/ASE 视图调用 `na_qi` 的路径前，必须重新论证此不变式。
     // SAFETY: this 由调用方按 COM 契约传入（NApo 内某视图字段地址）；按 COM 布局读首
     // 字段只为比较 vtable 地址，不解引用其它字段。
@@ -170,7 +170,7 @@ unsafe fn base_from_this(this: *mut c_void) -> *mut NApo {
 
 // ── Delegating IUnknown（聚合语义核心）───────────────────────
 // 引擎通过 IAPO/RT/CFG/ASE 接口指针调 QI/AddRef/Release 时，走的是 **delegating 版本**
-// （委托 pUnkOuter）——引擎 IAPO->QI(IUnknown) 必须返回 outer IUnknown（聚合身份），
+// （委托 pUnkOuter）：引擎 IAPO->QI(IUnknown) 必须返回 outer IUnknown（聚合身份），
 // 身份检查才通过（否则判接口来自不同对象 → 弃用 → 方法零调用）。
 // NonDelegating（na_qi/na_addref/na_release）保留为 inner 真实实现，供 outer 经特殊路径调用。
 
@@ -181,7 +181,7 @@ unsafe fn delegate_qi_at(base: *mut NApo, riid: *const GUID, ppv: *mut *mut c_vo
         // SAFETY: base 指向有效 NApo（本 unsafe fn 的指针契约）；riid/ppv 由 COM 契约保证。
         return unsafe { na_qi(base as *mut c_void, riid, ppv) };
     }
-    // ★ 委托 outer——引擎身份检查通过（IAPO->QI(IUnknown） = outer IUnknown)
+    // 委托 outer，引擎身份检查通过（IAPO->QI(IUnknown） = outer IUnknown)
     // SAFETY: COM 聚合契约保证 p_unk_outer 是有效 IUnknown 实现（引擎外壳，
     // 生命周期由引擎管理）；vtable 槽 0 为该对象的 QI。
     let outer_vtbl = unsafe { *(apo.p_unk_outer as *const *const usize) };
@@ -198,7 +198,7 @@ unsafe fn delegate_addref_at(base: *mut NApo) -> u32 {
         // SAFETY: base 指向有效 NApo（本 unsafe fn 的指针契约）。
         return unsafe { na_addref(base as *mut c_void) };
     }
-    // SAFETY: 同 delegate_qi_at——p_unk_outer 为有效聚合外壳，槽 1 为 AddRef。
+    // SAFETY: 同 delegate_qi_at。p_unk_outer 为有效聚合外壳，槽 1 为 AddRef。
     let outer_vtbl = unsafe { *(apo.p_unk_outer as *const *const usize) };
     // SAFETY: vtable 槽 1 为该 outer 的 AddRef，签名与 RefFn 一致。
     let addref: RefFn = unsafe { std::mem::transmute(*outer_vtbl.add(1)) };
@@ -213,7 +213,7 @@ unsafe fn delegate_release_at(base: *mut NApo) -> u32 {
         // SAFETY: base 指向有效 NApo（本 unsafe fn 的指针契约）。
         return unsafe { na_release(base as *mut c_void) };
     }
-    // SAFETY: 同 delegate_qi_at——p_unk_outer 为有效聚合外壳，槽 2 为 Release。
+    // SAFETY: 同 delegate_qi_at。p_unk_outer 为有效聚合外壳，槽 2 为 Release。
     let outer_vtbl = unsafe { *(apo.p_unk_outer as *const *const usize) };
     // SAFETY: vtable 槽 2 为该 outer 的 Release，签名与 RefFn 一致。
     let release: RefFn = unsafe { std::mem::transmute(*outer_vtbl.add(2)) };
@@ -319,7 +319,7 @@ unsafe extern "system" fn na_qi(
     let apo = as_apo(base);
 
     // QI(IUnknown) → 返回非委托 IUnknown 视图（EAPO:521-522，NonDelegatingUnknown 身份）。
-    // ★ 返回 `&vtbl_nondeg_unknown`（base+32），不是对象基址（base）——后者是 IAPO 委托视图，
+    // 返回 `&vtbl_nondeg_unknown`（base+32），基址 base 是 IAPO 委托视图，
     // 引擎对它的 QI 走委托 outer → 外壳不认 → 弃用零方法（实测根因）。
     if iid == IUnknown::IID {
         let nd_view = &raw const apo.vtbl_nondeg_unknown as *const IUnknownVtbl as *mut c_void;
@@ -346,7 +346,7 @@ unsafe extern "system" fn na_qi(
     };
     // SAFETY: ppv 非空已检查；target 是本对象内的 vtable 字段地址，偏移与所选接口一致。
     unsafe { *ppv = target };
-    // EAPO:519-538 对齐——QI 成功后调用「返回视图」的 AddRef：
+    // 与 EAPO 行为对齐：QI 成功后调用「返回视图」的 AddRef。
     // IUnknown 视图 = NonDAddRef；IAPO/RT/CFG/ASE 视图 = 该视图自己的 AddRef
     // （聚合时委托 outer->AddRef，非聚合时 na_addref）。
     // SAFETY: target 有效（本对象 vtable 字段）；其 vtable 槽 1 为该视图的 AddRef，
@@ -392,7 +392,7 @@ unsafe extern "system" fn na_release(this: *mut c_void) -> u32 {
         release_inner(apo.i_cfg);
         release_inner(apo.i_ase);
         // SAFETY: base 由 create_aggregate 用 Box::into_raw 交出所有权，且引用计数已
-        // 归零（上面 r==0 分支），此处是唯一一次回收，随后不再使用 base。
+        // 归零（上面 r==0 分支），此处是唯一一次回收，base 此后失效。
         drop(unsafe { Box::from_raw(base) });
     }
     r
@@ -536,13 +536,13 @@ pub unsafe fn create_aggregate(p_unk_outer: *mut c_void, clsid: GUID) -> *mut c_
     // SAFETY: qi/raw 来自上方 vtable 构造；IID 为静态常量，出参为本地变量，满足 QI 契约。
     let hr_apo = unsafe { qi(raw, &iapoid, &mut i_apo) };
     let mut i_apo_rt: *mut c_void = std::ptr::null_mut();
-    // SAFETY: 同上——RT 接口 QI。
+    // SAFETY: qi/raw 来自上方 vtable 构造；IID_IAPO_RT 为静态常量，出参为本地变量，满足 QI 契约。
     let hr_rt = unsafe { qi(raw, &rtid, &mut i_apo_rt) };
     let mut i_cfg: *mut c_void = std::ptr::null_mut();
-    // SAFETY: 同上——CFG 接口 QI。
+    // SAFETY: qi/raw 来自上方 vtable 构造；IID_IAPO_CONFIG 为静态常量，出参为本地变量，满足 QI 契约。
     let hr_cfg = unsafe { qi(raw, &cfgid, &mut i_cfg) };
     let mut i_ase: *mut c_void = std::ptr::null_mut();
-    // SAFETY: 同上——ASE 接口 QI。
+    // SAFETY: qi/raw 来自上方 vtable 构造；IID_IAUDIO_SYSTEM_EFFECTS 为静态常量，出参为本地变量，满足 QI 契约。
     let hr_ase = unsafe { qi(raw, &aseid, &mut i_ase) };
 
     if hr_apo.0 != 0 || hr_rt.0 != 0 || hr_cfg.0 != 0 || hr_ase.0 != 0 {
@@ -583,7 +583,7 @@ pub unsafe fn create_aggregate(p_unk_outer: *mut c_void, clsid: GUID) -> *mut c_
     // 4. 释放 unknown 临时引用（内部接口由 NApo 持有引用）。
     drop(unknown);
 
-    // 5. ★ 返回**非委托 IUnknown 视图**（offset 32，EAPO ClassFactory.cpp:73 语义）——
+    // 5. 返回**非委托 IUnknown 视图**（offset 32，与 EAPO ClassFactory 语义一致），
     //    引擎对返回值调 QI(IAPO) → na_qi（NonDQI，不委托）→ 直接返回 NApo 的 IAPO 视图。
     //    （旧实现返回基址 = IAPO 视图（委托 QI）→ 引擎 QI 走 outer→ 外壳不认 → 弃用零方法）
     let base = Box::into_raw(apo_box);
@@ -611,7 +611,7 @@ mod tests {
     #[test]
     fn non_aggregated_qi_unknown_succeeds() {
         // obj 现在是「非委托 IUnknown 视图」（base+OFF_ND_UNKNOWN），与 EAPO 一致。
-        // SAFETY: 测试创建——pUnkOuter=null 表示非聚合；返回指针随即断言非空，
+        // SAFETY: 测试创建。pUnkOuter=null 表示非聚合；返回指针随即断言非空，
         // 并在用例末尾用 release_aggregate 释放。
         let obj = unsafe { create_aggregate(std::ptr::null_mut(), CLSID_VXAPO_PRE_MIX) };
         assert!(!obj.is_null());
@@ -634,7 +634,7 @@ mod tests {
 
     #[test]
     fn qi_rt_returns_rt_interface() {
-        // SAFETY: 同前——非聚合创建，返回值断言非空且由本用例释放。
+        // SAFETY: pUnkOuter 为空指针表示非聚合创建，返回指针随即断言非空并由本用例释放。
         let obj = unsafe { create_aggregate(std::ptr::null_mut(), CLSID_VXAPO_PRE_MIX) };
         assert!(!obj.is_null());
 
@@ -657,7 +657,7 @@ mod tests {
 
     #[test]
     fn qi_cfg_returns_cfg_interface() {
-        // SAFETY: 同前——非聚合创建，返回值断言非空且由本用例释放。
+        // SAFETY: pUnkOuter 为空指针表示非聚合创建，返回指针随即断言非空并由本用例释放。
         let obj = unsafe { create_aggregate(std::ptr::null_mut(), CLSID_VXAPO_PRE_MIX) };
         assert!(!obj.is_null());
 
@@ -679,7 +679,7 @@ mod tests {
 
     #[test]
     fn qi_ase_returns_ase_interface() {
-        // SAFETY: 同前——非聚合创建，返回值断言非空且由本用例释放。
+        // SAFETY: pUnkOuter 为空指针表示非聚合创建，返回指针随即断言非空并由本用例释放。
         let obj = unsafe { create_aggregate(std::ptr::null_mut(), CLSID_VXAPO_PRE_MIX) };
         assert!(!obj.is_null());
 
@@ -701,7 +701,7 @@ mod tests {
 
     #[test]
     fn nondelegating_addref_release_handles_offset_view() {
-        // SAFETY: 同前——非聚合创建，返回值断言非空且由本用例释放。
+        // SAFETY: pUnkOuter 为空指针表示非聚合创建，返回指针随即断言非空并由本用例释放。
         let obj = unsafe { create_aggregate(std::ptr::null_mut(), CLSID_VXAPO_PRE_MIX) };
         assert!(!obj.is_null());
 
@@ -717,7 +717,7 @@ mod tests {
         // SAFETY: addref 为上述槽位函数，obj 有效（实现会经 base_from_this 回退基址
         // 再改 cref，不会在错误偏移上读写）。
         assert_eq!(unsafe { addref(obj) }, 2);
-        // SAFETY: 同上——release 为槽 2 的函数指针，obj 有效。
+        // SAFETY: release 为 vtable 槽 2 的函数指针，obj 为 create_aggregate 返回的有效指针。
         assert_eq!(unsafe { release(obj) }, 1);
 
         // SAFETY: 用例结束释放 create_aggregate 的 +1 引用。

@@ -9,13 +9,13 @@ use super::*;
 ///
 /// 返回 `(key, is_new)`。
 ///
-/// **只读句柄 bug（实证）**：旧实现已存在时用 `RegKey::open`（SAM_READ）
-/// 返回——后续 `write_child_apo_config` / `write_apo_slot` / `delete_value` 对只读句柄
-/// 全部拒绝访问（0x80070005），即使进程是管理员。已存在时必须重新以 SAM_ALL 打开
+/// **只读句柄语义**：已存在的键若用 `RegKey::open`（SAM_READ）打开，后续
+/// `write_child_apo_config` / `write_apo_slot` / `delete_value` 全部拒绝访问
+/// （0x80070005），即使进程是管理员。已存在时必须重新以 SAM_ALL 打开。
 /// （`RegKey::create`），is_new 判定仍是读 `version` 值。
 pub(super) fn ensure_fx_properties(fx_path: &str, tx: &mut Transaction) -> Result<(RegKey, bool)> {
     // 已存在：读 version 判定 is_new，然后以 KEY_SET_VALUE 最小写权限打开。
-    // （Windows 对 MMDevices 端点键只授予管理员 SetValue,ReadKey——请求
+    // （Windows 对 MMDevices 端点键只授予管理员 SetValue,ReadKey，请求
     //   KEY_ALL_ACCESS（含 CreateSubKey 位）会被拒绝 0x80070005。）
     if RegKey::open(HKEY_LOCAL_MACHINE, fx_path).is_ok() {
         let is_new = match RegKey::open(HKEY_LOCAL_MACHINE, fx_path) {
@@ -62,7 +62,7 @@ pub(super) fn record_slot_backups(
 /// 读取原始 APO GUID（用于子 APO 保留）。
 ///
 /// **self-preserve 过滤（实证）**：重装时槽位可能已是 VxAPO 自己的
-/// CLSID——必须视为「无原始 APO」，否则会把 VxAPO 自身保留为子 APO
+/// CLSID，必须视为「无原始 APO」，否则会把 VxAPO 自身保留为子 APO
 /// （快照 diff 实测 childPreMix=41C34613 自占）。
 pub(super) fn read_original_apo_guids(
     fx_key: &RegKey,
@@ -124,7 +124,7 @@ pub(super) fn write_child_apo_config(
     let info_key = format!("{}\\{}", CHILD_APO_PATH_ROOT, device_guid);
     let (root, sub_key) = split_hklm_path(&info_key)?;
     let info = RegKey::create(root, sub_key)?;
-    // （审查 #8）：新建信息区必须登记回滚——安装中途失败时随事务一起删除，
+    // （审查 #8）：新建信息区必须登记回滚，安装中途失败时随事务一起删除，
     // 否则残留信息区会让下次安装误判为“非全量路径”。
     tx.record(RollbackAction::DeleteKey {
         root: HKEY_LOCAL_MACHINE,
@@ -150,7 +150,7 @@ pub(super) fn write_child_apo_config(
         &config.install_mode.postmix_slot().value_name(),
     )?;
 
-    // 被覆盖槽位原值备份（**无条件**——uninstall 恢复槽位必须用它把 EAPO 等
+    // 被覆盖槽位原值备份（**无条件**：uninstall 恢复槽位必须用它把 EAPO 等
     // 第三方 APO 写回；child GUID 只在保留时写，原值备份始终写）。
     if let SlotValue::Guid(g) = read_slot_value(fx_key, config.install_mode.premix_slot()) {
         info.write_sz(BACKUP_PREMIX_SLOT_VALUE, &guid_to_string(&g))?;
@@ -159,7 +159,7 @@ pub(super) fn write_child_apo_config(
         info.write_sz(BACKUP_POSTMIX_SLOT_VALUE, &guid_to_string(&g))?;
     }
 
-    // 设备稳定身份（值，不是子键——迁移的 copy_values 只搬值；写成子键会丢）。
+    // 设备稳定身份（值，不是子键：迁移的 copy_values 只搬值，写成子键会丢）。
     let identity = read_endpoint_identity(endpoint_path);
     let history = merge_endpoint_history(&[
         identity.endpoint_history.clone(),
@@ -193,7 +193,7 @@ pub(super) fn split_hklm_path(
 ///
 /// 幂等：读 `HKCR\CLSID\{PreMix}\InprocServer32` 的 DLL 路径后调用
 /// `register_apo_with_path`，补写/覆盖 `AudioEngine\AudioProcessingObjects` 完整字段。
-/// 无绑定（从未 regsvr32）时跳过——CLI 安装前会自动注册，DllRegisterServer 也可单独做。
+/// 无绑定（从未 regsvr32）时跳过：CLI 安装前会自动注册，DllRegisterServer 也可单独做。
 pub(super) fn refresh_global_registration() -> Result<()> {
     let clsid_str = guid_to_string(&CLSID_VXAPO_PRE_MIX);
     let binding = format!(r"CLSID\{}\InprocServer32", clsid_str);
@@ -242,7 +242,7 @@ pub(super) fn delete_other_mode_slots(fx_key: &RegKey, mode: InstallMode) {
 
 /// 写入 APO CLSID 到指定槽位。
 ///
-/// **必须写 REG_SZ（GUID 字符串）**——EAPO 生态（RegistryHelper.h）与 Windows
+/// **必须写 REG_SZ（GUID 字符串）**：EAPO 生态（RegistryHelper.h）与 Windows
 /// 音频枚举器读此槽位期望 REG_SZ；写 REG_BINARY 会报
 /// 「Registry value ... has wrong type」导致 EAPO 无法枚举设备（实证）。
 /// 与 `slots::read_slot_value` 的 REG_SZ 解析分支一致。
@@ -255,7 +255,7 @@ pub(super) fn write_apo_slot(fx_key: &RegKey, slot: ApoSlot, guid: GUID) -> Resu
 ///
 /// EAPO 写槽位 GUID 的**同时**写 `{d3993a3f-99c2-4402-b5ec-a92a0367664b},{PID}`
 /// 的 REG_MULTI_SZ，值 = AUDIO_SIGNALPROCESSINGMODE_DEFAULT（{C18E2F7E-...}）。
-/// Windows 音频引擎按此判「该槽位 APO 参与默认处理模式」——缺了它父槽位 APO 不加载
+/// Windows 音频引擎按此判「该槽位 APO 参与默认处理模式」，缺了它父槽位 APO 不加载
 /// （实证：EAPO 当父时 VxAPO 子 APO 能加载；VxAPO 独立父槽位不加载）。
 pub(super) fn write_default_processmode(
     fx_key: &RegKey,

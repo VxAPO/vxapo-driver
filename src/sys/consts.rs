@@ -4,7 +4,7 @@
 //! （`sys/com/prelude.rs`、`sys/com/apo_types.rs`、`object/vx_reg_props.rs`、`utils/vx_error.rs`）。
 //!
 //! 只含常量定义，无逻辑、无 Windows API 调用。
-// 本模块是 CLSID 与 APOERR_* 的唯一来源（规范 3.3.7）：保留错误码全集供对表，仓内未必全部有消费者。
+// 本模块是 CLSID 与 APOERR_* 的唯一来源：保留错误码全集供与 Windows SDK 对表，仓内未必全部有消费者。
 #![allow(dead_code, unused_imports)]
 
 use windows::core::{GUID, HRESULT};
@@ -30,7 +30,7 @@ pub const CLSID_VXAPO_POST_MIX: GUID = GUID::from_values(
     [0x9C, 0x33, 0x42, 0x8B, 0x20, 0xD3, 0x94, 0x28],
 );
 
-// ── APO 专用 HRESULT 错误码（规范 3.3.7）────────────────────────────────────
+// ── APO 专用 HRESULT 错误码 ────────────────────────────────────────────────
 pub const APOERR_ALREADY_INITIALIZED: HRESULT = HRESULT(0x887D_0001u32 as i32);
 pub const APOERR_NOT_INITIALIZED: HRESULT = HRESULT(0x887D_0002u32 as i32);
 pub const APOERR_FORMAT_NOT_SUPPORTED: HRESULT = HRESULT(0x887D_0003u32 as i32);

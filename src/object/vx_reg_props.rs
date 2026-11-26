@@ -94,7 +94,7 @@ pub static REG_PROPS_POST_MIX: APO_REG_PROPERTIES = make_reg_props(CLSID_VXAPO_P
 const _: () = {
     assert!(APO_FLAGS.0 == 0x0000_000D);
     // EAPO 对照：CRegAPOProperties<1> = u32NumAPOInterfaces=1（audiodg 校验
-    // 接口数与 iidAPOInterfaceList 长度必须一致——曾写 3 导致独立父槽位被拒）。
+    // 接口数与 iidAPOInterfaceList 长度必须一致，写 3 会导致独立父槽位被拒）。
     assert!(REG_PROPS_PRE_MIX.u32NumAPOInterfaces == 1);
     assert!(
         REG_PROPS_PRE_MIX.u32NumAPOInterfaces as usize
@@ -277,13 +277,13 @@ mod tests {
 }
 
 #[allow(dead_code)] // 死簇：仅被已死的调用链引用，删除需整链评估
-/// 单个 CLSID 的注册信息（规范 7.5）。
+/// 单个 CLSID 的注册信息。
 #[derive(Debug)]
 pub struct ClsidEntry {
     pub clsid: GUID,
     pub clsid_str: String,
     /// CLSID 父键(Default) 友好名（EAPO 对齐：EAPO 注册树父键有
-    /// (Default)="EqualizerAPO Pre-Mix Class"，VxAPO 之前缺失——补上供引擎辨识）。
+    /// (Default)="EqualizerAPO Pre-Mix Class"，供引擎辨识 APO 用）。
     pub friendly_name: String,
 }
 

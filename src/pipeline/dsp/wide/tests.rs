@@ -92,7 +92,7 @@ fn width_rms(samples: &[Vec<f32>], start: usize) -> f32 {
 
 #[test]
 fn gain_cuts_side_low_and_leaves_highs_flat() {
-    // 新语义：宽度不再靠提升侧信号能量。Gain 只衰减侧低频
+    // 当前语义：宽度来自相对高频感，Gain 只衰减侧低频
     // （side_low_gain = 1 − 1.0·Gain，衰减位置 = crossover_hz），
     // 高频段不做任何提升：低频侧能量随 Gain 单调下降、高频侧能量不变。
     let side_width = |freq: f32, gain: f32| -> f32 {
@@ -138,7 +138,7 @@ fn gain_cuts_side_low_and_leaves_highs_flat() {
 
 // 增益映射（低架深度 = low_shelf_depth_db·Gain，拐点 = 分频点，Q = 0.707）
 // 已由 bass_tilts_down_per_low_shelf_and_highs_stay_flat 直接按实测响应覆盖，
-// 不再单独断言内部增益字段。
+// 内部增益字段由端到端行为断言覆盖。
 
 #[test]
 fn air_depth_drives_center_attenuation() {
@@ -213,7 +213,7 @@ fn center_signal_preserved_without_air_and_symmetric() {
 
 #[test]
 fn bass_tilts_down_per_low_shelf_and_highs_stay_flat() {
-    // 新语义：低频不再「保持能量」，而是按 low_shelf_gain = 1 − 0.5·Gain
+    // 当前语义：低频按 low_shelf_gain = 1 − 0.5·Gain 衰减，
     // 整体下压（Gain=1 → −6dB）让出相对高频感；高频不提升。
     // 纯中央低频（L==R）只走直通搁架：输出 ≈ 输入 · low_shelf_gain。
     let centered_low_rms = |gain: f32| -> f32 {
@@ -284,7 +284,7 @@ fn bass_tilts_down_per_low_shelf_and_highs_stay_flat() {
 #[test]
 fn fir_split_reconstructs_delayed_input() {
     // 线性相位 FIR 完美重建：低频支路 + 高频支路 = 延迟 center 帧的原信号
-    // （逐样本，含相位——这是 FIR 相对 IIR 分频的核心优势）。
+    // （逐样本，含相位，这是 FIR 相对 IIR 分频的核心优势）。
     let mut f = WideFilter::new(WideParams {
         air: 1.0,
         ..Default::default()
@@ -316,7 +316,7 @@ fn fir_split_reconstructs_delayed_input() {
 
 #[test]
 fn fir_split_reconstructs_partitioned_high_rate() {
-    // 192k：4096 抽头走分块 FFT——低通支路 + 互补高通必须仍等于
+    // 192k：4096 抽头走分块 FFT，低通支路 + 互补高通必须仍等于
     // 延迟 latency 帧的原信号（延迟对齐环正确性）。
     let mut f = WideFilter::new(WideParams {
         air: 1.0,
@@ -388,7 +388,7 @@ fn latency_is_fir_center() {
 #[test]
 fn air_absorption_follows_physical_curve() {
     // 纯中置输入（L==R）：空气吸收应随频率升高衰减加深（物理曲线形状），
-    // 且比原单极点低通柔和——1k 处衰减不超过 -3dB，16k 处明显更深。
+    // 且比单极点低通柔和：1k 处衰减不超过 -3dB，16k 处明显更深。
     fn tone_attenuation_db(air: f32, freq: f32) -> f32 {
         let mut f = WideFilter::new(WideParams {
             air,
@@ -762,10 +762,10 @@ fn hard_panned_hf_keeps_its_position() {
     assert!(m0 < 0.05, "α=0 不该产生 mid: {m0}");
     // （α=1 的侧能量下降属去相关本身，见下方按「能量守恒」的判据。）
 
-    // 位置判据：α=0 必须**逐样本**等于延迟后的原信号（干路一次都不能经过
-    // 分离器——两支路各带自己的群延迟，用它当干声会让侧高频相对中置平移）。
+    // 位置判据：α=0 必须**逐样本**等于延迟后的原信号（干路全程绕开
+    // 分离器，两支路各带自己的群延迟，用它当干声会让侧高频相对中置平移）。
     let pos_err = |side_itd: f32| -> f32 {
-        // air 不能为 0：gain/air/side_itd 全零会让效果判为 inactive 直接直通，
+        // air 须非 0：gain/air/side_itd 全零会让效果判为 inactive 直接直通，
         // 那样测不到链路本身。中置空气对纯侧信号无影响，只用来让链路跑起来。
         let mut f = WideFilter::new(WideParams {
             air: 0.354331,
@@ -948,7 +948,7 @@ fn extreme_antiphase_is_bounded() {
 
 #[test]
 fn output_is_linear_below_knee_and_never_clips() {
-    // 新语义：链路不再过 tanh。输出未触及软膝（0.9）时处理是线性的——
+    // 链路不过 tanh。输出未触及软膝（0.9）时处理是线性的，
     // 输入等比放大、输出峰值等比放大；超过软膝由 output_soft_clip 兜底，峰值恒 ≤ 1.0。
     let peak = |amp: f32| -> f32 {
         let mut f = WideFilter::new(WideParams {

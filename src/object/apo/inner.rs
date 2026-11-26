@@ -13,7 +13,7 @@ use crate::sys::audio_defs::get_channel_names;
 pub struct ApoObjectInner {
     pub current_chain: Box<Chain>,
     pub outgoing_chain: Option<Box<Chain>>,
-    /// 退役链：过渡完成后由 RT 线程移入，控制线程锁内统一析构。
+    /// 退役链：过渡完成后由 RT 线程放入，控制线程锁内统一析构。
     pub retired_chain: Option<Box<Chain>>,
     pub pipeline_context: PipelineContext,
     pub transition: Option<SmoothingProvider>,
@@ -23,7 +23,7 @@ pub struct ApoObjectInner {
     pub pending_reload: bool,
     /// 阻塞式重载标志：同一过渡周期内至多触发一次重载。
     pub reloading: bool,
-    /// 生效配置指纹（配置变更检测）——当前生效链的 filter_spec 有序序列。
+    /// 生效配置指纹（配置变更检测），即当前生效链的 filter_spec 有序序列。
     pub active_spec: Vec<String>,
     /// 上次成功 Lock 的(config_path, mtime, size, 采样率, 通道) 键
     /// （修订：同键 Relock 直接复用现有链、保留滤波器状态，避免端点重协商时的
@@ -40,7 +40,7 @@ pub struct ApoObjectInner {
     /// 启动淡入剩余采样数。
     pub startup_fade_remaining: usize,
     /// 最近几次 APOProcess 调用记录（诊断，RT 固定数组零分配）：
-    /// `(秒, 输入帧数, 输入 flags, 输入峰值, 输出 flags, 输出峰值)`——Unlock 时随日志输出，
+    /// `(秒, 输入帧数, 输入 flags, 输入峰值, 输出 flags, 输出峰值)`，Unlock 时随日志输出，
     /// 用于区分“浏览器/引擎注入超大输入”与“DSP 自身数值爆炸”（诊断增强）。
     pub last_calls: [(u64, u32, u32, f32, u32, f32); 8],
     /// `last_calls` 环形写索引（自增，取模即可）。
@@ -158,7 +158,7 @@ mod tests {
         assert_eq!(out[0], 0.0);
         assert_eq!(out[(total - 1) * 2], 0.0);
         assert_eq!(inner.startup_fade_remaining, 0);
-        // 静音结束后（计数器归零）后续处理不再改动输出。
+        // 静音结束后（计数器归零）后续处理保持输出不变。
         let mut out2 = vec![1.0f32; 4];
         inner.apply_startup_fade(&mut out2, 2, 2);
         assert_eq!(out2, vec![1.0f32; 4]);

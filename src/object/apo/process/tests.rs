@@ -3,7 +3,7 @@ use crate::object::vx_reg_props::CLSID_VXAPO_PRE_MIX;
 
 /// 测试：`apo_process_panic_fallback` 在模拟 panic 后输出清零 + BUFFER_SILENT + error_count++。
 ///
-/// 直接用 `catch_unwind` + 注入 panic 的闭包验证防御路径——不依赖真实 FFI 调用。
+/// 用 `catch_unwind` + 注入 panic 的闭包验证防御路径，绕开真实 FFI 调用。
 #[test]
 fn rt_panic_fallback_silences_output() {
     // 构造 APO：1 输入 1 输出，输出缓冲 960 帧。

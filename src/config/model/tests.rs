@@ -229,7 +229,7 @@ fn band_count_out_of_range_rejected() {
 
 #[test]
 fn single_band_peq_accepted() {
-    // 单块下限 1——允许 1 段卡 / 无组裸 band（UI 设计规范 01）。
+    // 单块下限 1，允许 1 段卡 / 无组裸 band。
     let toml = r#"
 [[effects]]
 type = "peq"

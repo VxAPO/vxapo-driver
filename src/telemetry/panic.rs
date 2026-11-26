@@ -1,4 +1,4 @@
-//! telemetry/panic.rs — panic hook 安装（规范 9.2）
+//! telemetry/panic.rs — panic hook 安装
 //!
 //! 职责：捕获 panic 信息写入 logger（RtViolation 级别），然后 `abort()`。
 //!
@@ -15,7 +15,7 @@ static INSTALL: Once = Once::new();
 
 /// 安装全局 panic hook。
 ///
-/// `logger` 必须是 `'static`——panic hook 是全局的，必须在程序整个生命周期内有效。
+/// `logger` 必须是 `'static`：panic hook 是全局的，须在程序整个生命周期内有效。
 ///
 /// panic hook 行为：
 /// 1. 捕获 panic 信息

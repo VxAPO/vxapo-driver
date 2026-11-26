@@ -122,7 +122,7 @@ pub fn is_stable_biquad(a1: f32, a2: f32) -> bool {
 
 /// RT 音频线程入口调用一次：设置 SSE MXCSR 的 FTZ（bit15）+ DAZ（bit6）。
 ///
-/// 设置后硬件直接把次正规数当 0 处理，DSP 代码无需任何逐采样检测。
+/// 设置后硬件直接把次正规数当 0 处理，DSP 代码省去逐采样检测。
 /// thread_local 幂等：同一线程重复调用无额外开销。
 #[inline]
 pub fn init_audio_thread() {

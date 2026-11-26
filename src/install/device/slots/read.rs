@@ -22,8 +22,8 @@ pub fn read_slot_value(fx_key: &RegKey, slot: ApoSlot) -> SlotValue {
     let value_name = slot.value_name();
 
     // Windows 槽位值同时存在 REG_SZ（EAPO 等第三方写 GUID 字符串，实证）与
-    // REG_BINARY（16 字节 LE，部分实现/VxAPO 旧写）两种格式——按真实类型自动识别。
-    // 全零 GUID（{00000000-...}）是 Windows 的「无 APO」占位，归一为 NoValue——
+    // REG_BINARY（16 字节 LE，部分实现/VxAPO 旧写）两种格式，按真实类型自动识别。
+    // 全零 GUID（{00000000-...}）是 Windows 的「无 APO」占位，归一为 NoValue，
     // 否则 detect_install_mode 会把全零槽位误判为已占用。
     match fx_key.read_value(&value_name) {
         Ok(crate::sys::registry::RegValue::Sz(s)) => {
@@ -49,7 +49,7 @@ pub fn read_slot_value(fx_key: &RegKey, slot: ApoSlot) -> SlotValue {
 
 /// EAPO 三档安装模式探测（DeviceAPOInfo.cpp 396-413，C41-C44）。
 ///
-/// 纯逻辑 API——调用方（APP/守护）负责准备输入，driver 只做判定：
+/// 纯逻辑 API：调用方（APP/守护）负责准备输入，driver 只做判定。
 ///
 /// | 优先级 | 条件 | 模式 |
 /// |--------|------|------|

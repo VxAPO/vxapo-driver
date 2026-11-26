@@ -1,6 +1,6 @@
 //! dsp/fir.rs — FIR 执行基础设施
 //!
-//! - SIMD 点积（AVX2+FMA 运行时探测，标量 mul_add 回退）——从 convolution.rs
+//! - SIMD 点积（AVX2+FMA 运行时探测，标量 mul_add 回退），从 convolution.rs
 //!   迁出，供 Wide / 混合 PEQ 共用；
 //! - 直接 FIR 延迟线与分段点积（2 的幂环形缓冲， 语义）；
 //! - 分块 FFT 卷积（uniform partitioned overlap-add，块跨调用累积、输出驱动，
@@ -54,7 +54,7 @@ unsafe fn dot_avx2_fma(a: &[f32], b: &[f32]) -> f32 {
     while i + 8 <= n {
         // SAFETY: i + 8 <= n <= a.len()，add(i) 与 loadu（允许非对齐）均在界内。
         let va = unsafe { _mm256_loadu_ps(a.as_ptr().add(i)) };
-        // SAFETY: 同上——b.len() 同样覆盖 i + 8。
+        // SAFETY: b.len() 同样覆盖 i + 8，loadu 允许非对齐访问。
         let vb = unsafe { _mm256_loadu_ps(b.as_ptr().add(i)) };
         acc = _mm256_fmadd_ps(va, vb, acc);
         i += 8;
@@ -167,7 +167,7 @@ impl PartitionedFir {
     /// 每帧进样 + 输出一个样本。
     ///
     /// 块固定跨调用累积：输入不满块时输出 0（对齐 EAPO），块满立即处理；
-    /// 不做 per-call flush——`Reset` 时才清空（流停止时不满块与 EAPO 一致丢弃）。
+    /// 不做 per-call flush，仅在 `Reset` 时清空（流停止时不满块按 EAPO 语义丢弃）。
     pub(crate) fn process_channel(&mut self, k: usize, x: f32) -> f32 {
         let block_len = self.block_len;
         let ch = &mut self.channels[k];

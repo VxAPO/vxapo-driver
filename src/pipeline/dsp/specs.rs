@@ -1,7 +1,7 @@
 //! pipeline/dsp/specs.rs — 效果器参数表（UI 契约单一来源）
 //!
 //! 用途：cli `effects schema --json` 透传本表，app 依据它生成
-//! `src/lib/effects.generated.ts`（决策 2）——参数范围、步进与默认值只在此维护一份。
+//! `src/lib/effects.generated.ts`：参数范围、步进与默认值只在此维护一份。
 //!
 //! 数值来源：**默认值运行时取自各 `*Params::default()`**（避免表与实现漂移，
 //! 测试逐项锁定）；范围与步进为 UI 暴露范围，与解析层 `config/model/convert.rs`
@@ -17,8 +17,8 @@ use crate::pipeline::dsp::wide::WideParams;
 
 /// 单个参数的可调范围、步进、默认值与单位。
 ///
-/// 注意：本表给的是 driver 的**权威数值**，不做 UI 显示精度处理——长浮点
-/// （如 wide air=`0.354331`）在输入框里放不下、正常使用也不需要该精度，
+/// 注意：本表给的是 driver 的**权威数值**，不做 UI 显示精度处理，长浮点
+/// （如 wide air=`0.354331`）在输入框里放不下，正常使用只需更少精度，
 /// 显示层就近取整（如 `0.3543`）属 app 自身取舍，不是漂移。
 /// 同理，app 为「新增效果器」选定的 UI 起点若与 driver 默认值不同
 /// （如 wide `gain` 0.05 vs 0.0），那是产品取舍，应显式声明在 app 侧。
@@ -263,7 +263,7 @@ mod tests {
         assert_eq!(find("loudness", "phon"), 80.0);
         assert_eq!(find("loudness", "reference_phon"), 80.0);
         // 本表给的是 driver 的**精确**默认值（0.2 / 1.76993）。
-        // UI 侧显示精度是 app 自己的取舍（输入框放不下长浮点，正常使用也不需要
+        // UI 侧显示精度是 app 自己的取舍（输入框放不下长浮点，正常使用只需更少精度，
         // 这么高精度），app 按自己的显示规则就近取整即可，不属漂移。
         assert_eq!(find("wide", "air"), q(0.2_f32));
         assert_eq!(find("aural", "drive"), q(1.769_93_f32));

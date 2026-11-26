@@ -33,7 +33,7 @@
 //! - Wet/Dry 0..1
 //!
 //! 次正规数：RT 音频线程入口已设硬件 FTZ/DAZ（见 math.rs），与 biquad/fir 一致，
-//! 无需逐采样冲刷；输出端 is_finite 兜底防止非有限值泄漏。
+//! 省去逐采样冲刷；输出端 is_finite 兜底防止非有限值泄漏。
 
 use crate::pipeline::dsp::filter::Filter;
 
@@ -639,7 +639,7 @@ impl Filter for ReverbFilter {
             let right = self.d2[1].write_read(right, self.d2_delay[1]);
 
             // 双槽交叉反馈（论文“global figure eight”）
-            // 循环增益只在槽内低通/高通之后乘一次；交叉路径不再乘，
+            // 循环增益只在槽内低通/高通之后乘一次；交叉路径跳过该乘法，
             // 避免完整环路等效增益变成 loop_gain² 导致尾音衰减过快。
             self.right_sum = left;
             self.left_sum = right;

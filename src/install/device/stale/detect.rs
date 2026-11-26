@@ -151,7 +151,7 @@ pub(super) fn collect_stale_records(active_guids: &HashSet<String>) -> Result<Ve
         let snapshot_path = Path::new(SNAPSHOT_DIR).join(format!("{guid}.json"));
         let has_info = !info_values.is_empty();
         // 只有软件信息区（Child APOs）里有记录的才算“安装残留”；
-        // ProgramData 里可能只是暂时未插入设备的用户配置，不能当残留清理。
+        // ProgramData 里可能只是暂时未插入设备的用户配置，判定为需保留。
         if !has_info {
             continue;
         }
