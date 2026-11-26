@@ -43,7 +43,6 @@ use crate::sys::com::prelude::{E_FAIL, GUID, implement};
     IAudioProcessingObjectConfiguration,
     IAudioSystemEffects
 )]
-#[allow(dead_code)]
 pub struct ApoObject {
     pub(crate) clsid: GUID,
     pub(crate) state_cell: StateCell,

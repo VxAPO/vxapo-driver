@@ -276,10 +276,10 @@ mod tests {
     }
 }
 
-#[allow(dead_code)] // 死簇：仅被已死的调用链引用，删除需整链评估
 /// 单个 CLSID 的注册信息。
 #[derive(Debug)]
 pub struct ClsidEntry {
+    #[allow(dead_code)] // 测试断言 clsid，生产只用 clsid_key_path
     pub clsid: GUID,
     pub clsid_str: String,
     /// CLSID 父键(Default) 友好名（EAPO 对齐：EAPO 注册树父键有

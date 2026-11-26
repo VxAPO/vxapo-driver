@@ -13,16 +13,16 @@ use crate::utils::vx_error::Result;
 pub enum ErrorPolicy {
     /// 链处理失败时直通（仅当输入有效时安全）。
     Bypass,
-    #[allow(dead_code)] // 死簇：仅被已死的调用链引用，删除需整链评估
-    /// 链处理失败时静音。
+    /// 链处理失败时静音。生产默认 Bypass，测试覆盖静音分支。
+    #[cfg_attr(not(test), allow(dead_code))]
     Silence,
 }
 
-#[allow(dead_code)] // 死簇：仅被已死的调用链引用，删除需整链评估
 /// 处理参数。
 pub struct ProcessParams {
     pub input_channels: u32,
     pub output_channels: u32,
+    #[allow(dead_code)] // 生产路径不读，测试断言采样率传递
     pub sample_rate: u32,
     pub max_frame_count: usize,
     pub valid_frame_count: usize,

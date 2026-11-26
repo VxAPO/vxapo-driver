@@ -52,12 +52,12 @@ pub trait Filter: Send + Sync + std::fmt::Debug {
         None
     }
 
-    #[allow(dead_code)] // 死簇：仅被已死的调用链引用，删除需整链评估
     /// 是否就地处理（in-place）。
     ///
     /// 默认 true：滤波器直接修改传入的 `samples` 缓冲，省去额外中间副本。
-    /// 若某滤波器 `false`，Chain 需在调用其 `process` 前保存输入副本（未来落点；
-    /// 当前内置滤波器均返回 true）。
+    /// 若某滤波器 `false`，Chain 需在调用其 `process` 前保存输入副本。
+    /// 当前内置滤波器均返回 true，故无调用者。
+    #[expect(dead_code, reason = "trait 契约方法，当前内置滤波器均为 in-place")]
     fn is_in_place(&self) -> bool {
         true
     }
@@ -67,9 +67,12 @@ pub trait Filter: Send + Sync + std::fmt::Debug {
         0
     }
 
-    #[allow(dead_code)] // 死簇：仅被已死的调用链引用，删除需整链评估
     /// 最大帧数约束。默认 None（无约束）。
     /// Some(n) 表示 process 每次最多处理 n 帧。
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "trait 契约方法，当前无滤波器设帧数上限")
+    )]
     fn max_frame_count(&self) -> Option<usize> {
         None
     }
@@ -149,7 +152,6 @@ impl Filter for ChannelScopedFilter {
 // DspContext
 // ══════════════════════════════════════════════════════════════════════════════
 
-#[allow(dead_code)] // 死簇：仅被已死的调用链引用，删除需整链评估
 /// 引擎统一上下文。纯数据结构，不包含任何 Windows 类型。
 ///
 /// 由调用方从 `PipelineContext` + 额外参数构造（调用方依赖 `pipeline/context.rs`）。
@@ -158,21 +160,28 @@ impl Filter for ChannelScopedFilter {
 pub struct DspContext {
     /// 采样率（Hz）。
     pub sample_rate: u32,
-    /// 通道数。
+    /// 通道数（由 channel_names.len() 推得，字段保留供诊断）。
+    #[allow(dead_code)]
     pub channel_count: u32,
     /// 通道掩码（`dwChannelMask` 格式）。
+    #[allow(dead_code)]
     pub channel_mask: u32,
     /// 通道名列表（`Copy:` 命令依赖）。
     pub channel_names: Vec<String>,
     /// 最大帧数（`Convolution` 预分配依赖）。
+    #[allow(dead_code)]
     pub max_frame_count: u32,
     /// 每样本位数。
+    #[allow(dead_code)]
     pub bits_per_sample: u32,
     /// 设备类型。
+    #[allow(dead_code)]
     pub device_type: DeviceType,
     /// 处理阶段。
+    #[allow(dead_code)]
     pub stage: ProcessingStage,
     /// 变量存储（`Eval:` 命令变量）。
+    #[allow(dead_code)]
     pub variables: HashMap<String, f64>,
     /// 响度补偿开关（默认开；`Loudness: off` 由 config 层关闭，APP 未来接口）。
     pub loudness_enabled: std::cell::Cell<bool>,
@@ -184,7 +193,11 @@ pub struct DspContext {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeviceType {
     Render,
-    #[allow(dead_code)] // 死簇：仅被已死的调用链引用，删除需整链评估
+    /// 采集端点。当前只处理渲染端点，变体保留以区分设备方向。
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "生产路径只处理渲染端点，测试用于方向对照")
+    )]
     Capture,
 }
 
@@ -192,12 +205,6 @@ pub enum DeviceType {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProcessingStage {
     None,
-    #[allow(dead_code)] // 死簇：仅被已死的调用链引用，删除需整链评估
-    PreMix,
-    #[allow(dead_code)] // 死簇：仅被已死的调用链引用，删除需整链评估
-    PostMix,
-    #[allow(dead_code)] // 死簇：仅被已死的调用链引用，删除需整链评估
-    Capture,
 }
 
 // ══════════════════════════════════════════════════════════════════════════════

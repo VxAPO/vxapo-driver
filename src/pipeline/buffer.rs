@@ -8,11 +8,11 @@ use crate::sys::com::apo_types::{
 #[cfg(test)]
 const SILENCE_THRESHOLD: f32 = 1e-10;
 
-#[allow(dead_code)] // 死簇：仅被已死的调用链引用，删除需整链评估
 /// 缓冲区信息，封装 APO_CONNECTION_PROPERTY 的字段。
 pub(crate) struct BufferInfo {
     pub ptr: *mut f32,
     pub valid_frames: usize,
+    #[allow(dead_code)] // 生产按 valid_frames 判静音，flags 供诊断
     pub flags: APO_BUFFER_FLAGS,
     pub channels: usize,
 }

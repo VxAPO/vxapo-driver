@@ -81,11 +81,23 @@ pub enum BiquadType {
     HighShelf,
     LowPass,
     HighPass,
-    #[allow(dead_code)] // 死簇：仅被已死的调用链引用，删除需整链评估
+    /// 带通。生产路径不构造，测试用于验证系数公式。
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "生产路径不构造，测试验证系数公式")
+    )]
     BandPass,
-    #[allow(dead_code)] // 死簇：仅被已死的调用链引用，删除需整链评估
+    /// 陷波。生产路径不构造，测试用于验证系数公式。
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "生产路径不构造，测试验证系数公式")
+    )]
     Notch,
-    #[allow(dead_code)] // 死簇：仅被已死的调用链引用，删除需整链评估
+    /// 全通。生产路径不构造，测试用于验证系数公式。
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "生产路径不构造，测试验证系数公式")
+    )]
     AllPass,
 }
 
@@ -454,11 +466,17 @@ mod simd_df2t {
 /// 双二阶滤波器结构类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BiquadStructure {
-    #[allow(dead_code)] // 死簇：仅被已死的调用链引用，删除需整链评估
     /// 直接形式 I（最直观，两组延迟线）。
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "生产默认用转置形式，测试覆盖各形式")
+    )]
     DirectFormI,
-    #[allow(dead_code)] // 死簇：仅被已死的调用链引用，删除需整链评估
     /// 直接形式 II（一组延迟线，节省内存）。
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "生产默认用转置形式，测试覆盖各形式")
+    )]
     DirectFormII,
     /// 转置直接形式 II（数值最稳定，EqualizerAPO 默认，生产推荐）。
     DirectFormIITransposed,
@@ -510,8 +528,8 @@ impl BiquadFilter {
         self.coeffs = coeffs;
     }
 
-    #[allow(dead_code)] // 死簇：仅被已死的调用链引用，删除需整链评估
-    /// 获取当前系数。
+    /// 获取当前系数。测试用于断言系数更新。
+    #[cfg_attr(not(test), expect(dead_code, reason = "测试用于断言系数更新"))]
     pub fn coeffs(&self) -> BiquadCoeffs {
         self.coeffs
     }

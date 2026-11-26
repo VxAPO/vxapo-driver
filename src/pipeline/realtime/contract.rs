@@ -28,7 +28,7 @@ use std::cell::Cell;
 ///
 /// `Send + Sync` 上界：RT 类型要能在实时线程与构造线程之间传递/共享，
 /// 缺少这两个 auto trait 的标记没有意义。
-#[allow(dead_code)] // 公开标记 trait：暂无仓内实现者，作为 API 契约保留
+#[expect(dead_code, reason = "公开标记 trait，作为 RT 安全性契约保留")]
 pub unsafe trait RtSafe: Send + Sync {}
 
 /// 标记类型可以在实时路径中使用（值语义，无副作用）。
@@ -36,7 +36,10 @@ pub unsafe trait RtSafe: Send + Sync {}
 /// # Safety
 ///
 /// 类型必须是 `Copy`，不包含任何非 `RtSafe` 的字段。
-#[allow(dead_code)] // 公开标记 trait：暂无仓内消费者，作为 API 契约保留
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "公开标记 trait，测试覆盖其约束语义")
+)]
 pub unsafe trait RtCopy: Copy {}
 
 // SAFETY: f32 是 Copy、无堆分配、无 Drop、方法无副作用，满足 RtCopy 约束。
@@ -130,7 +133,6 @@ pub fn exit_rt_context() {
 /// `dead_code` 只在 release 下出现：debug 下由 `RT_DEPTH` 的读写与断言宏使用；
 /// release 下断言宏整体编译为空操作，本函数除被宏引用外暂无直接调用者。
 /// 它是对外 API 契约的一部分，故保留。
-#[allow(dead_code)] // 公开 API：release 下断言宏编译为空，故暂无调用者
 #[inline(always)]
 pub fn is_rt_context() -> bool {
     #[cfg(debug_assertions)]
@@ -233,7 +235,10 @@ macro_rules! rt_require_non_rt {
 /// # Safety
 ///
 /// `index` 必须在 `[0, slice.len())` 范围内。
-#[allow(dead_code)] // 公开 API：DSP 逐采样索引的 RT 安全替代
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "DSP 逐采样索引的 RT 安全替代，测试覆盖其行为")
+)]
 #[inline(always)]
 pub unsafe fn rt_index<T>(slice: &[T], index: usize) -> &T {
     debug_assert!(
@@ -252,7 +257,10 @@ pub unsafe fn rt_index<T>(slice: &[T], index: usize) -> &T {
 /// # Safety
 ///
 /// `index` 必须在 `[0, slice.len())` 范围内。
-#[allow(dead_code)] // 公开 API：DSP 逐采样索引的 RT 安全替代
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "DSP 逐采样索引的 RT 安全替代，测试覆盖其行为")
+)]
 #[inline(always)]
 pub unsafe fn rt_index_mut<T>(slice: &mut [T], index: usize) -> &mut T {
     debug_assert!(

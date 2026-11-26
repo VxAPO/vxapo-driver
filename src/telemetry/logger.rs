@@ -15,8 +15,11 @@ pub enum LogLevel {
     Info,
     Warning,
     Error,
-    // RtViolation 由 panic.rs 的 panic hook 使用；该链路在 lib test 目标下不可见，--all-targets 需保留
-    #[allow(dead_code)]
+    /// 由 panic hook 写入（telemetry/panic.rs 的 cfg(not(test)) 分支）。
+    #[cfg_attr(
+        test,
+        expect(dead_code, reason = "panic hook 在 cfg(not(test)) 分支使用")
+    )]
     RtViolation,
 }
 

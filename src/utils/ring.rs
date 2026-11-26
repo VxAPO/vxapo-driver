@@ -65,9 +65,4 @@ impl<T: Copy + Default> RingBuffer<T> {
         self.read_pos.store(read.wrapping_add(1), Ordering::Release);
         Some(value)
     }
-
-    #[allow(dead_code)] // 死簇：仅被已死的调用链引用，删除需整链评估
-    pub fn capacity(&self) -> usize {
-        self.capacity
-    }
 }

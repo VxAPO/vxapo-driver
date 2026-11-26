@@ -6,7 +6,9 @@
 
 use crate::sys::registry::RegKey;
 use crate::utils::vx_error::{Result, VxApoError};
-use windows::Win32::System::Registry::{HKEY, HKEY_LOCAL_MACHINE};
+#[cfg(test)]
+use windows::Win32::System::Registry::HKEY;
+use windows::Win32::System::Registry::HKEY_LOCAL_MACHINE;
 use windows::Win32::System::Services::SC_HANDLE;
 use windows::core::PWSTR;
 
@@ -585,8 +587,8 @@ pub(crate) fn restart_endpoint_device(device_guid: &str, is_capture: bool) -> Re
 // 内部辅助（测试用）
 // ══════════════════════════════════════════════════════════════════════════════
 
-/// 使用显式路径查询（测试可注入 HKCU 路径验证逻辑）。
-#[allow(dead_code)]
+/// 使用显式路径查询（测试注入 HKCU 路径验证逻辑）。
+#[cfg(test)]
 fn is_disabled_at(root: HKEY, path: &str) -> Result<bool> {
     let key = match RegKey::open(root, path) {
         Ok(k) => k,

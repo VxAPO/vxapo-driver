@@ -34,21 +34,6 @@ const DEDUP_WINDOW_MS: u32 = 10;
 // 事件类型
 // ══════════════════════════════════════════════════════════════════════════════
 
-/// 监控到的变更事件类型。
-///
-/// 生产路径经 wait_and_handle 返回该类型；构造目前只有单测覆盖，故整体保留。
-#[allow(dead_code)]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum WatchEvent {
-    /// 监控目录内发生变更（**目录级通知**：`FindFirstChangeNotificationW`
-    /// 不提供具体文件名（澄清），无法逐文件过滤）。
-    /// 触发方（object/apo.rs hot_reload）重新解析 config.toml，经 spec 指纹
-    /// 比对决定是否真正切换（内容未变 → 幂等跳过，无听感副作用）。
-    DirectoryChanged(PathBuf), // watch_dir
-    /// 注册表配置变化（保留：poll_registry 哈希兜底，低频）。
-    RegistryChanged,
-}
-
 // ══════════════════════════════════════════════════════════════════════════════
 // ConfigWatcher
 // ══════════════════════════════════════════════════════════════════════════════
@@ -65,9 +50,6 @@ pub struct ConfigWatcher {
     shutdown_event: HANDLE,
     /// 目录变更通知句柄（FindFirstChangeNotificationW）。
     notify_handle: HANDLE,
-    #[allow(dead_code)] // 死簇：仅被已死的调用链引用，删除需整链评估
-    /// 上次注册表哈希（poll_registry 用）。
-    last_registry_hash: Option<u64>,
 }
 
 impl ConfigWatcher {
@@ -98,7 +80,6 @@ impl ConfigWatcher {
             watch_dir,
             shutdown_event,
             notify_handle,
-            last_registry_hash: None,
         }
     }
 
@@ -154,21 +135,6 @@ impl ConfigWatcher {
 
         // WAIT_TIMEOUT/WAIT_FAILED：不应发生（首等待无限），保守退出。
         false
-    }
-
-    /// 检查注册表变更（哈希比对，低频；与目录监控并行）。
-    #[cfg(test)]
-    pub fn poll_registry(&mut self, current_hash: u64) -> Option<WatchEvent> {
-        if let Some(last) = self.last_registry_hash {
-            if last != current_hash {
-                self.last_registry_hash = Some(current_hash);
-                return Some(WatchEvent::RegistryChanged);
-            }
-        } else {
-            // 首次调用：仅记录，不触发。
-            self.last_registry_hash = Some(current_hash);
-        }
-        None
     }
 
     /// 停止监控：置位 shutdown 事件 + 关闭通知句柄。
@@ -237,22 +203,6 @@ impl Drop for ConfigWatcher {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn watcher_tracks_registry_hash() {
-        // poll_registry 用占位句柄即可（new 失败不影响哈希追踪）。
-        let dir = std::env::temp_dir().join("vxapo_watcher_test_nonexist");
-        let shutdown = HANDLE(std::ptr::null_mut());
-        let mut watcher = ConfigWatcher::new(dir, shutdown);
-        // 首次调用只记录
-        assert!(watcher.poll_registry(42).is_none());
-        // 相同哈希不触发
-        assert!(watcher.poll_registry(42).is_none());
-        // 变化触发一次
-        assert_eq!(watcher.poll_registry(43), Some(WatchEvent::RegistryChanged));
-        // 再相同不触发
-        assert!(watcher.poll_registry(43).is_none());
-    }
 
     #[test]
     fn watcher_nonexistent_dir_returns_invalid_handle() {

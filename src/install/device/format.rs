@@ -17,8 +17,8 @@ const WAVEFORMATEX_MIN_SIZE: usize = 18;
 /// WAVEFORMATEXTENSIBLE 额外长度（22 字节）。
 const WAVEFORMATEXTENSIBLE_EXTRA_SIZE: usize = 22;
 
-/// WAVE_FORMAT_PCM（标准 PCM 格式，仅在测试中使用）。
-#[allow(dead_code)]
+/// WAVE_FORMAT_PCM（标准 PCM 格式，测试构造用）。
+#[cfg(test)]
 const WAVE_FORMAT_PCM: u16 = 0x0001;
 
 /// WAVE_FORMAT_EXTENSIBLE（可扩展格式，含通道掩码和子格式 GUID）。
