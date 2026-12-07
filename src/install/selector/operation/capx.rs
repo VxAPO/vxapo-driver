@@ -98,11 +98,25 @@ pub(super) fn restore_sysfx(device_guid: &str, endpoint_path: &str) -> Result<()
         sysfx::plan_msfx_restore_defaults(&paths)?
     };
 
+    // 逐条尽力写回：模板键可能在读取备份与写回之间被系统删除，单条失败
+    // 不该挡住其余模板值，也不该让卸载停在恢复阶段。
     for change in &changes {
-        let key = RegKey::open_for_write(HKEY_LOCAL_MACHINE, &change.key_path)?;
-        match &change.target {
-            Some(target) => key.write_sz(&change.value_name, target)?,
-            None => key.delete_value(&change.value_name)?,
+        let key = match RegKey::open_for_write(HKEY_LOCAL_MACHINE, &change.key_path) {
+            Ok(k) => k,
+            Err(e) => {
+                log::warn!(
+                    "restore_sysfx: 打开模板键失败，跳过 {}：{e}",
+                    change.key_path
+                );
+                continue;
+            }
+        };
+        let written = match &change.target {
+            Some(target) => key.write_sz(&change.value_name, target),
+            None => key.delete_value(&change.value_name),
+        };
+        if let Err(e) = written {
+            log::warn!("restore_sysfx: 写回 {} 失败：{e}", change.key_path);
         }
     }
 

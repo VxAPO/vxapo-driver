@@ -257,10 +257,15 @@ pub fn plan_msfx_takeover(
 }
 
 /// 根据安装时保存的备份生成恢复微软默认效果的变更。
+///
+/// 备份里的模板键可能已随端点重新枚举消失（拔插、端口迁移后 GUID 变化）。
+/// 那种情况下没有任何值需要恢复，跳过该条备份。
 pub fn plan_msfx_restore(backups: &[SysFxBackup]) -> Result<Vec<SysFxChange>> {
     let mut changes = Vec::new();
     for backup in backups {
-        let key = RegKey::open(HKEY_LOCAL_MACHINE, &backup.key_path)?;
+        let Ok(key) = RegKey::open(HKEY_LOCAL_MACHINE, &backup.key_path) else {
+            continue;
+        };
         let current_stream = key.read_sz(PKEY_FX_STREAM_EFFECT_CLSID);
         let current_mode = key.read_sz(PKEY_FX_MODE_EFFECT_CLSID);
 
@@ -694,6 +699,18 @@ mod tests {
         assert_eq!(backups.len(), 1);
         assert_eq!(backups[0].stream.as_deref(), Some(MS_CAPX_STREAM_CLSID));
         assert_eq!(backups[0].mode.as_deref(), Some(MS_CAPX_MODE_CLSID));
+    }
+
+    #[test]
+    fn plan_msfx_restore_skips_absent_template_key() {
+        // 端点重新枚举后备份指向的模板键消失：没有可恢复的值，跳过而非报错。
+        let backups = vec![SysFxBackup {
+            key_path: r"SOFTWARE\VxAPO\__absent_template__\FxProperties".to_string(),
+            stream: None,
+            mode: Some(MS_CAPX_MODE_CLSID.to_string()),
+        }];
+        let changes = plan_msfx_restore(&backups).expect("缺失的模板键不算错误");
+        assert!(changes.is_empty());
     }
 
     #[test]

@@ -343,7 +343,11 @@ pub fn uninstall_endpoint(device_guid: &str) -> Result<()> {
 
     // ── 恢复 Windows“设备默认效果”（CAPX MSFX 模板）──────────────────────
     // 必须先于删除信息区执行：安装时保存的微软原始 APO 值在信息区里。
-    restore_sysfx(device_guid, &endpoint_path)?;
+    // 恢复是尽力而为：模板键可能已随端点重新枚举消失，或键 ACL 拒绝写入。
+    // 那两种情况下卸载仍须走完，否则残留信息区会让每次重试都停在同一处。
+    if let Err(e) = restore_sysfx(device_guid, &endpoint_path) {
+        log::warn!("uninstall: 恢复设备默认效果失败（继续卸载）：{e}");
+    }
 
     // ── 删除 VxAPO 独立安装信息区（含所有备份）────────────────────
     // **卸载 ≠ 快照恢复**（纠正）：卸载只删 VxAPO 自己的 CLSID，
