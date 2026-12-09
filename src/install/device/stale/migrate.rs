@@ -132,6 +132,18 @@ pub fn migrate_install(
         snapshot_migrated = true;
     }
 
+    // 迁移由提权 CLI 执行，复制出来的 config.toml 会继承「管理员可写、交互用户只读」
+    // 的 ACL；App 以普通用户写配置会报权限不足。这两个路径一旦落到新 GUID 目录就
+    // 立刻授权，后续任一步失败返回时目标配置也已可写。
+    let target_dir = Path::new(CONFIG_ROOT).join(new_guid);
+    let target_snapshot = Path::new(SNAPSHOT_DIR).join(format!("{new_guid}.json"));
+    if let Err(e) = grant_interactive_modify(&target_dir) {
+        warnings.push(format!("授予交互用户目录权限失败：{e}"));
+    }
+    if let Err(e) = grant_interactive_modify(&target_snapshot) {
+        warnings.push(format!("授予交互用户快照权限失败：{e}"));
+    }
+
     let install_repaired = if repaired {
         let mode = primary
             .info_values
@@ -212,13 +224,6 @@ pub fn migrate_install(
             "迁移后目标端点的 VxAPO 安装状态仍不完整（version / Child APOs 缺失）",
         ));
     }
-
-    // 迁移由提权 CLI 执行，复制出来的 config.toml 会继承“管理员可写、
-    // 交互用户只读”的 ACL；App 以普通用户写配置会报权限不足。
-    // 这里显式给交互用户 Modify（目录递归 + 快照文件）。
-    let target_dir = Path::new(CONFIG_ROOT).join(new_guid);
-    grant_interactive_modify(&target_dir);
-    grant_interactive_modify(&Path::new(SNAPSHOT_DIR).join(format!("{new_guid}.json")));
 
     let mut removed_guids = Vec::new();
     for source in &group {

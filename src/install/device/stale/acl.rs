@@ -18,8 +18,8 @@ pub fn cleanup_orphan(guid: &str) -> Result<()> {
 /// 修复迁移后 config/snapshot 的 ACL：给交互用户授予 Modify。
 pub fn fix_config_acl(guid: &str) -> Result<()> {
     validate_guid(guid)?;
-    grant_interactive_modify(&Path::new(CONFIG_ROOT).join(guid));
-    grant_interactive_modify(&Path::new(SNAPSHOT_DIR).join(format!("{guid}.json")));
+    grant_interactive_modify(&Path::new(CONFIG_ROOT).join(guid))?;
+    grant_interactive_modify(&Path::new(SNAPSHOT_DIR).join(format!("{guid}.json")))?;
     Ok(())
 }
 
@@ -34,11 +34,12 @@ pub(super) fn delete_child_apo_key(guid: &str) -> Result<()> {
 
 /// 给交互登录用户授予 Modify 权限（icacls SID `*S-1-5-4`）。
 ///
-/// 目录使用 `(OI)(CI)M /T` 递归；文件直接 `M`。失败只记录告警，
-/// 不影响迁移结果（App 侧仍可提示用户以管理员运行一次修复）。
-pub(super) fn grant_interactive_modify(path: &Path) {
+/// 目录使用 `(OI)(CI)M /T` 递归；文件直接 `M`。路径不存在时视为已满足。
+/// `icacls` 的启动失败与非零退出码都转成 `Err`：调用方据此记入迁移告警，
+/// App 侧另有 `stale fix-acl` 可再试一次。
+pub(super) fn grant_interactive_modify(path: &Path) -> Result<()> {
     if !path.exists() {
-        return;
+        return Ok(());
     }
     let mut cmd = std::process::Command::new("icacls");
     cmd.arg(path);
@@ -47,7 +48,18 @@ pub(super) fn grant_interactive_modify(path: &Path) {
     } else {
         cmd.args(["/grant", "*S-1-5-4:M", "/C", "/Q"]);
     }
-    let _ = cmd.output();
+    let out = cmd
+        .output()
+        .map_err(|e| VxApoError::internal(format!("启动 icacls 失败：{e}")))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    Err(VxApoError::internal(format!(
+        "icacls 退出码 {:?}：{}",
+        out.status.code(),
+        stderr.trim()
+    )))
 }
 
 pub(super) fn archive_guid_files(guid: &str) -> Result<()> {
