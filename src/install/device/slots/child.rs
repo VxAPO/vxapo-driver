@@ -140,6 +140,19 @@ pub fn child_apo_key_exists(device_guid: &str) -> bool {
     RegKey::open(root, sub_key).is_ok()
 }
 
+/// 判断某设备是否有 VxAPO 安装信息区，访问失败与「不存在」分开返回。
+///
+/// `Ok(true)` 键存在；`Ok(false)` 键不存在（错误码 2/3）；`Err` 访问被拒或
+/// 其他注册表错误。
+pub fn child_apo_key_exists_checked(device_guid: &str) -> crate::utils::vx_error::Result<bool> {
+    let key_path = format!("{}\\{}", CHILD_APO_PATH_ROOT, device_guid);
+    let (root, sub_key) = match split_path(&key_path) {
+        Some(v) => v,
+        None => return Ok(false),
+    };
+    Ok(RegKey::open_if_exists(root, sub_key)?.is_some())
+}
+
 /// 读取子 APO GUID。
 ///
 /// 运行期 `Initialize` 用端点 GUID 反查安装信息区：

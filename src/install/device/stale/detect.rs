@@ -199,14 +199,29 @@ pub(super) fn read_info_values(guid: &str) -> Result<HashMap<String, RegValue>> 
 pub(super) fn target_health(guid: &str) -> Result<bool> {
     let endpoint_path = find_endpoint_path(guid)?;
     let fx_path = format!("{endpoint_path}\\{FX_PROPERTIES_KEY}");
-    let Some(fx_key) = RegKey::open(HKEY_LOCAL_MACHINE, &fx_path).ok() else {
+    target_health_at(
+        HKEY_LOCAL_MACHINE,
+        &fx_path,
+        child_apo_key_exists_checked(guid)?,
+    )
+}
+
+/// 按给定 FxProperties 路径与信息区存在性判定安装健康度（测试用 HKCU 键）。
+///
+/// 健康 = 版本值匹配 + 安装信息区存在 + 至少一个槽位仍指向 VxAPO。
+pub(super) fn target_health_at(
+    root: windows::Win32::System::Registry::HKEY,
+    fx_path: &str,
+    child_key_exists: bool,
+) -> Result<bool> {
+    let Some(fx_key) = RegKey::open(root, fx_path).ok() else {
         return Ok(false);
     };
     let version_ok = fx_key
         .read_sz("version")
         .map(|v| v == INSTALL_VERSION)
         .unwrap_or(false);
-    if !version_ok || !child_apo_key_exists(guid) {
+    if !version_ok || !child_key_exists {
         return Ok(false);
     }
     // 槽位仍指向 VxAPO：版本值与信息区还在但槽位被第三方接管时安装已不完整。

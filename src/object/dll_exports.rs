@@ -196,7 +196,8 @@ pub extern "system" fn DllCanUnloadNow() -> HRESULT {
 
 // ── AudioEngine APO 注册键常量（对齐 EAPO 注册树， reg query 实证）──
 const AE_FLAGS: u32 = 0x0000_000D; // FRAMESPERSECOND_MUST_MATCH | BITSPERSAMPLE_MUST_MATCH | INPLACE
-const AE_MAX_INSTANCES: u32 = 0xFFFF_FFFF;
+/// AudioEngine APO 注册键 `MaxInstances`：与 `REG_PROPS_*.u32MaxInstances` 一致。
+pub(crate) const AE_MAX_INSTANCES: u32 = 0xFFFF_FFFF;
 const AE_NUM_INTERFACES: u32 = 1;
 const AE_VERSION_MAJOR: u32 = 1;
 const AE_VERSION_MINOR: u32 = 0;

@@ -111,24 +111,25 @@ pub fn migrate_install(
     let mut config_migrated = false;
     let mut snapshot_migrated = false;
 
+    // 已复制到目标的新文件，失败时回滚删除，避免半迁移残留。
+    let mut copied_files: Vec<PathBuf> = Vec::new();
+    let target_config = Path::new(CONFIG_ROOT).join(new_guid).join("config.toml");
+    let target_snapshot = Path::new(SNAPSHOT_DIR).join(format!("{new_guid}.json"));
+
     if let Some(source) = &config_source
         && !source.guid.eq_ignore_ascii_case(new_guid)
     {
         archive_target_file(new_guid, "config.toml")?;
-        copy_file(
-            &source.path,
-            &Path::new(CONFIG_ROOT).join(new_guid).join("config.toml"),
-        )?;
+        copy_file(&source.path, &target_config)?;
+        copied_files.push(target_config.clone());
         config_migrated = true;
     }
     if let Some(source) = &snapshot_source
         && !source.guid.eq_ignore_ascii_case(new_guid)
     {
         archive_target_file(new_guid, "snapshot.json")?;
-        copy_file(
-            &source.path,
-            &Path::new(SNAPSHOT_DIR).join(format!("{new_guid}.json")),
-        )?;
+        copy_file(&source.path, &target_snapshot)?;
+        copied_files.push(target_snapshot.clone());
         snapshot_migrated = true;
     }
 
@@ -136,7 +137,6 @@ pub fn migrate_install(
     // 的 ACL；App 以普通用户写配置会报权限不足。这两个路径一旦落到新 GUID 目录就
     // 立刻授权，后续任一步失败返回时目标配置也已可写。
     let target_dir = Path::new(CONFIG_ROOT).join(new_guid);
-    let target_snapshot = Path::new(SNAPSHOT_DIR).join(format!("{new_guid}.json"));
     if let Err(e) = grant_interactive_modify(&target_dir) {
         warnings.push(format!("授予交互用户目录权限失败：{e}"));
     }
@@ -158,15 +158,33 @@ pub fn migrate_install(
             .and_then(|(pre, post)| mode_from_slots(&pre, &post))
             .or_else(|| Some(detect_mode_for_guid(new_guid)))
             .unwrap_or(InstallMode::SfxEfx);
-        repair_install(new_guid, &target.name, mode)?;
+        // 修复失败时删除已复制的目标文件：目标端点未完成修复，留着迁移来的
+        // 配置/快照会让下次重试看到「目标已有配置」而选错来源。
+        if let Err(e) = repair_install(new_guid, &target.name, mode) {
+            for file in &copied_files {
+                if let Err(ce) = fs::remove_file(file) {
+                    log::warn!("stale migrate: 回滚删除 {} 失败：{ce}", file.display());
+                }
+            }
+            return Err(e);
+        }
         // 槽位改写要**重启端点**才生效：引擎缓存端点 APO 链，只改注册表不会
         // 立刻重载（新起的流仍加载旧 APO，直到端点/服务重建）。
         // 注意：写/删 FxProperties 值本身可在服务运行时完成（只需 KEY_SET_VALUE 句柄，
         // `open_for_write` 即是）。停服在这里没有「解锁」作用，故跳过停服。
-        let repair_endpoint_path = find_endpoint_path(new_guid)?;
-        let is_capture = repair_endpoint_path.contains("Capture");
-        if let Err(e) = crate::install::audiodg::restart_endpoint_device(new_guid, is_capture) {
-            log::warn!("stale migrate: 修复后端点重启失败（改动将在下次端点重建时生效）：{e}");
+        match find_endpoint_path(new_guid) {
+            Ok(repair_endpoint_path) => {
+                let is_capture = repair_endpoint_path.contains("Capture");
+                if let Err(e) =
+                    crate::install::audiodg::restart_endpoint_device(new_guid, is_capture)
+                {
+                    warnings.push(format!("修复后端点重启失败：{e}"));
+                }
+            }
+            Err(e) => {
+                // 端点路径查询失败不使迁移失败：安装配置已写入，重启可延后。
+                warnings.push(format!("修复后查询端点路径失败，跳过端点重启：{e}"));
+            }
         }
         true
     } else {
@@ -220,6 +238,11 @@ pub fn migrate_install(
     }
 
     if !target_health(new_guid).unwrap_or(false) {
+        for file in &copied_files {
+            if let Err(ce) = fs::remove_file(file) {
+                log::warn!("stale migrate: 回滚删除 {} 失败：{ce}", file.display());
+            }
+        }
         return Err(VxApoError::internal(
             "迁移后目标端点的 VxAPO 安装状态仍不完整（version / Child APOs 缺失）",
         ));
@@ -365,40 +388,53 @@ pub(super) fn copy_file(src: &Path, dst: &Path) -> Result<()> {
     rename_with_retry(&tmp, dst).map_err(|e| VxApoError::internal(format!("替换文件失败：{e}")))
 }
 
-/// `tmp → 目标` 原子替换，带有限重试。
+/// `tmp → 目标` 原子替换，带退避重试。
 ///
 /// 迁移全程不停 AudioSrv（config.toml 不会被"占用"：DLL 一次性 `fs::read` +
 /// 目录通知热重载，App 自身一直在用 tmp+rename 改写），因此存在极端时间窗：
 /// DLL 的 watcher 刚触发、`fs::read` 正在读 config.toml 时
 /// `fs::rename`（MoveFileEx REPLACE_EXISTING）会拿到 ERROR_SHARING_VIOLATION。
-/// 读窗口是微秒级，重试即可跨过，避免一次瞬时冲突让整次迁移硬失败。
-/// 仅对"可能瞬时"的错误码重试（5 ACCESS_DENIED / 32 SHARING_VIOLATION /
-/// 33 LOCK_VIOLATION 及 PermissionDenied），其余错误立即返回。
+/// 读窗口是微秒级，按退避重试跨过；重试耗尽时返回带最终错误码的错误。
+/// 仅对 Windows 错误码 5 ACCESS_DENIED / 32 SHARING_VIOLATION / 33 LOCK_VIOLATION
+/// 重试，其余错误立即返回。
 pub(super) fn rename_with_retry(tmp: &Path, dst: &Path) -> std::io::Result<()> {
-    const ATTEMPTS: usize = 5;
+    const ATTEMPTS: usize = 6;
     const BACKOFF_MS: u64 = 50;
     let mut last: Option<std::io::Error> = None;
     for attempt in 0..ATTEMPTS {
         match fs::rename(tmp, dst) {
             Ok(()) => return Ok(()),
             Err(e) if is_transient_sharing_error(&e) => {
+                let delay = BACKOFF_MS.saturating_mul(1u64 << attempt.min(4));
+                log::warn!(
+                    "rename_with_retry: 第 {} 次重命名失败（错误码 {:?}），{}ms 后重试：{e}",
+                    attempt + 1,
+                    e.raw_os_error(),
+                    delay
+                );
                 last = Some(e);
                 if attempt + 1 < ATTEMPTS {
-                    std::thread::sleep(std::time::Duration::from_millis(BACKOFF_MS));
+                    std::thread::sleep(std::time::Duration::from_millis(delay));
                 }
             }
             Err(e) => return Err(e),
         }
     }
-    Err(last.unwrap_or_else(|| std::io::Error::other("rename retry exhausted")))
+    let err = last.unwrap_or_else(|| std::io::Error::other("rename retry exhausted"));
+    log::warn!(
+        "rename_with_retry: 重试 {} 次仍失败，最终错误码 {:?}：{err}",
+        ATTEMPTS,
+        err.raw_os_error()
+    );
+    Err(err)
 }
 
 /// 是否为可能瞬时消失的共享/锁冲突（可重试）。
+///
+/// 按 Windows 错误码判定：5 ACCESS_DENIED / 32 SHARING_VIOLATION / 33 LOCK_VIOLATION。
+/// 无错误码的 PermissionDenied 视为确定性失败。
 pub(super) fn is_transient_sharing_error(e: &std::io::Error) -> bool {
-    match e.raw_os_error() {
-        Some(5) | Some(32) | Some(33) => true,
-        _ => e.kind() == std::io::ErrorKind::PermissionDenied,
-    }
+    matches!(e.raw_os_error(), Some(5) | Some(32) | Some(33))
 }
 
 pub(super) fn archive_target_file(target_guid: &str, name: &str) -> Result<()> {

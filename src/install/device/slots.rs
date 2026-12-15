@@ -42,7 +42,10 @@ mod child;
 mod read;
 mod types;
 
-pub use child::{CHILD_APO_PATH_ROOT, ChildApoKind, child_apo_key_exists, read_child_apo_guid};
+pub use child::{
+    CHILD_APO_PATH_ROOT, ChildApoKind, child_apo_key_exists, child_apo_key_exists_checked,
+    read_child_apo_guid,
+};
 pub use read::{detect_install_mode, read_all_slots, read_slot_value};
 pub use types::{
     ApoSlot, FX_PROPERTIES_KEY, INSTALL_VERSION, INSTALL_VERSION_LEGACY, InstallMode, SlotValue,

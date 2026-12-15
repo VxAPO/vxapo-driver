@@ -162,7 +162,6 @@ pub fn write_install_config(
                 let _ = e;
             }
         }
-        record_slot_backups(&fx_key, config.install_mode, &fx_path, &mut tx)?;
         // 已存在的键永不登记整键 DeleteKey：本流程会改写/删除的值逐个登记原值回滚。
         record_fx_value_backups(
             HKEY_LOCAL_MACHINE,
@@ -425,13 +424,8 @@ pub fn uninstall_endpoint(device_guid: &str) -> Result<()> {
 
     // ── 删除子 APO 配置（旧遗留值，best-effort） ─────────────────────────
 
-    // 卸载按安装模式删除对应 PID 的 ProcessingModes 值（{d3993a3f-...},5/6/7）。
-    // 安装只为实际槽位写这些值：LfxGfx 不写；SfxMfx 写 5/6；SfxEfx 写 5/7。
-    // 槽位值已被删除，残留的 ProcessingModes 会指向不存在的 APO 槽位。
-    for pid in [5u32, 6, 7] {
-        let name = format!("{{d3993a3f-99c2-4402-b5ec-a92a0367664b}},{pid}");
-        let _ = fx_key.delete_value(&name);
-    }
+    // 卸载清理安装流程写入的 ProcessingModes 值（{d3993a3f-...},5/6/7）。
+    delete_processing_modes(&fx_key);
 
     for name in &["childGuid", "allowSilentBuffer", "autoAdjust", "version"] {
         let _ = fx_key.delete_value(name);

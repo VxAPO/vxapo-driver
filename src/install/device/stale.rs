@@ -36,7 +36,7 @@ use crate::install::device::identity::{
 use crate::install::device::info::{detect_mode_for_guid, enumerate_devices, find_endpoint_path};
 use crate::install::device::slots::{
     ApoSlot, CHILD_APO_PATH_ROOT, ChildApoKind, FX_PROPERTIES_KEY, INSTALL_VERSION, InstallMode,
-    child_apo_key_exists,
+    child_apo_key_exists_checked,
 };
 use crate::install::device::sysfx::{SYSFX_BACKUP_VALUE, decode_backups, is_vxapo_clsid};
 use crate::sys::registry::{RegKey, RegValue, delete_tree, split_key};

@@ -8,6 +8,8 @@ use super::detect::*;
 use super::*;
 
 /// 清理一个无法匹配到活跃端点的旧 GUID 记录。
+///
+/// 归档成功后才删除原文件与记录键：复制失败时返回 Err，配置与快照原样保留。
 pub fn cleanup_orphan(guid: &str) -> Result<()> {
     validate_guid(guid)?;
     archive_guid_files(guid)?;
@@ -62,26 +64,63 @@ pub(super) fn grant_interactive_modify(path: &Path) -> Result<()> {
     )))
 }
 
+/// 把旧 GUID 的 config 目录与 snapshot 复制到迁移备份区。
+///
+/// 复制失败返回 Err 且不删除任何原文件；全部复制成功后才删除原文件。
+/// 目录项逐个复制，任一失败都中止并保留原目录。
 pub(super) fn archive_guid_files(guid: &str) -> Result<()> {
-    let backup = Path::new(MIGRATION_BACKUP_DIR).join(guid);
+    archive_guid_files_from(
+        guid,
+        Path::new(CONFIG_ROOT),
+        Path::new(SNAPSHOT_DIR),
+        Path::new(MIGRATION_BACKUP_DIR),
+    )
+}
+
+/// 带路径参数的归档实现（测试用临时目录）。
+pub(super) fn archive_guid_files_from(
+    guid: &str,
+    config_root: &Path,
+    snapshot_dir: &Path,
+    backup_root: &Path,
+) -> Result<()> {
+    let backup = backup_root.join(guid);
     fs::create_dir_all(&backup)
         .map_err(|e| VxApoError::internal(format!("创建归档目录失败：{e}")))?;
-    let config_dir = Path::new(CONFIG_ROOT).join(guid);
+    let config_dir = config_root.join(guid);
+    let snapshot = snapshot_dir.join(format!("{guid}.json"));
+
     if config_dir.exists() {
         let dst = backup.join("config_dir");
-        let _ = fs::create_dir_all(&dst);
-        for entry in fs::read_dir(&config_dir).into_iter().flatten().flatten() {
+        fs::create_dir_all(&dst)
+            .map_err(|e| VxApoError::internal(format!("创建归档配置目录失败：{e}")))?;
+        let entries = fs::read_dir(&config_dir)
+            .map_err(|e| VxApoError::internal(format!("读取配置目录失败：{e}")))?;
+        for entry in entries {
+            let entry =
+                entry.map_err(|e| VxApoError::internal(format!("读取配置目录项失败：{e}")))?;
             let path = entry.path();
             if path.is_file() {
-                let _ = fs::copy(&path, dst.join(entry.file_name()));
+                let target = dst.join(entry.file_name());
+                fs::copy(&path, &target).map_err(|e| {
+                    VxApoError::internal(format!("归档配置 {} 失败：{e}", path.display()))
+                })?;
             }
         }
-        let _ = fs::remove_dir_all(&config_dir);
     }
-    let snapshot = Path::new(SNAPSHOT_DIR).join(format!("{guid}.json"));
     if snapshot.exists() {
-        let _ = fs::copy(&snapshot, backup.join("snapshot.json"));
-        let _ = fs::remove_file(&snapshot);
+        fs::copy(&snapshot, backup.join("snapshot.json"))
+            .map_err(|e| VxApoError::internal(format!("归档快照失败：{e}")))?;
+    }
+
+    // 全部复制成功后才删除原文件。
+    if config_dir.exists() {
+        fs::remove_dir_all(&config_dir)
+            .map_err(|e| VxApoError::internal(format!("删除旧配置目录失败：{e}")))?;
+    }
+    if snapshot.exists() {
+        fs::remove_file(&snapshot)
+            .map_err(|e| VxApoError::internal(format!("删除旧快照失败：{e}")))?;
     }
     Ok(())
 }

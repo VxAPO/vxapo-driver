@@ -77,7 +77,9 @@ const fn make_reg_props(clsid: GUID) -> APO_REG_PROPERTIES {
         u32MaxInputConnections: 1,
         u32MinOutputConnections: 1,
         u32MaxOutputConnections: 1,
-        u32MaxInstances: 1,
+        // 与 AudioEngine 注册键 MaxInstances 及 EAPO DEFAULT_APOREG_MAXINSTANCES 对齐：
+        // 同端点可实例化多路流（引擎以 GetRegistrationProperties 为准）。
+        u32MaxInstances: 0xFFFF_FFFF,
         u32NumAPOInterfaces: 1,
         iidAPOInterfaceList: [IID_IAPO],
     }
@@ -107,6 +109,8 @@ const _: () = {
     assert!(REG_PROPS_PRE_MIX.szFriendlyName[0] != 0);
     assert!(REG_PROPS_PRE_MIX.Flags.0 == REG_PROPS_POST_MIX.Flags.0);
     assert!(REG_PROPS_PRE_MIX.u32MaxInputConnections == REG_PROPS_POST_MIX.u32MaxInputConnections);
+    assert!(REG_PROPS_PRE_MIX.u32MaxInstances == 0xFFFF_FFFF);
+    assert!(REG_PROPS_POST_MIX.u32MaxInstances == 0xFFFF_FFFF);
 };
 
 // ══════════════════════════════════════════════════════════════════════════════
@@ -273,6 +277,18 @@ mod tests {
     fn version_numbers() {
         assert_eq!(REG_PROPS_PRE_MIX.u32MajorVersion, 1);
         assert_eq!(REG_PROPS_PRE_MIX.u32MinorVersion, 0);
+    }
+
+    #[test]
+    fn max_instances_matches_audio_engine_registration() {
+        // 与 AudioEngine\AudioProcessingObjects\{clsid}\MaxInstances 保持一致：
+        // 引擎以 GetRegistrationProperties 为准，同端点多路流需要 ULONG_MAX。
+        assert_eq!(REG_PROPS_PRE_MIX.u32MaxInstances, 0xFFFF_FFFF);
+        assert_eq!(REG_PROPS_POST_MIX.u32MaxInstances, 0xFFFF_FFFF);
+        assert_eq!(
+            REG_PROPS_PRE_MIX.u32MaxInstances,
+            crate::object::dll_exports::AE_MAX_INSTANCES
+        );
     }
 }
 

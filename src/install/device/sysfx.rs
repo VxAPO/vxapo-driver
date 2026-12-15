@@ -763,4 +763,101 @@ mod tests {
             vec!["K|{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},6|-"]
         );
     }
+
+    #[test]
+    fn takeover_plan_only_targets_template_values() {
+        use windows::Win32::System::Registry::HKEY_CURRENT_USER;
+
+        // 模拟含模板值的 MSFX 键：生成的变更只能针对模板值名，不涉及端点槽位。
+        const TEST_ROOT: &str = r"SOFTWARE\VxAPO_Test_SysfxTakeover";
+        let _ = crate::sys::registry::delete_tree(HKEY_CURRENT_USER, TEST_ROOT);
+        let key = RegKey::create(HKEY_CURRENT_USER, TEST_ROOT).unwrap();
+        key.write_sz(PKEY_FX_STREAM_EFFECT_CLSID, MS_CAPX_STREAM_CLSID)
+            .unwrap();
+        key.write_sz(PKEY_FX_MODE_EFFECT_CLSID, MS_CAPX_MODE_CLSID)
+            .unwrap();
+
+        let changes = plan_takeover_for_key(&key, TEST_ROOT, InstallMode::SfxEfx, true, true)
+            .expect("接管计划应生成");
+        assert!(!changes.is_empty());
+        for change in &changes {
+            assert!(
+                change.value_name == PKEY_FX_STREAM_EFFECT_CLSID
+                    || change.value_name == PKEY_FX_MODE_EFFECT_CLSID,
+                "只允许模板值名：{}",
+                change.value_name
+            );
+            assert_eq!(change.key_path, TEST_ROOT);
+        }
+        // SfxEfx：stream 换 PreMix，mode 删除。
+        assert_eq!(changes.len(), 2);
+        assert_eq!(
+            changes[0].target,
+            Some(guid_to_string(&CLSID_VXAPO_PRE_MIX))
+        );
+        assert_eq!(changes[1].target, None);
+
+        drop(key);
+        let _ = crate::sys::registry::delete_tree(HKEY_CURRENT_USER, TEST_ROOT);
+    }
+
+    #[test]
+    fn takeover_plan_skips_third_party_mode_and_vxapo_stream() {
+        use windows::Win32::System::Registry::HKEY_CURRENT_USER;
+
+        // stream 已是 VxAPO、mode 是微软 CAPX：只删 mode（D-P2-20 用例）。
+        const TEST_ROOT: &str = r"SOFTWARE\VxAPO_Test_SysfxTakeover2";
+        let _ = crate::sys::registry::delete_tree(HKEY_CURRENT_USER, TEST_ROOT);
+        let key = RegKey::create(HKEY_CURRENT_USER, TEST_ROOT).unwrap();
+        let vx = guid_to_string(&CLSID_VXAPO_PRE_MIX);
+        key.write_sz(PKEY_FX_STREAM_EFFECT_CLSID, &vx).unwrap();
+        key.write_sz(PKEY_FX_MODE_EFFECT_CLSID, MS_CAPX_MODE_CLSID)
+            .unwrap();
+
+        let changes = plan_takeover_for_key(&key, TEST_ROOT, InstallMode::SfxEfx, true, true)
+            .expect("接管计划应生成");
+        assert_eq!(changes.len(), 1, "stream 已是 VxAPO 时不重写");
+        assert_eq!(changes[0].value_name, PKEY_FX_MODE_EFFECT_CLSID);
+        assert_eq!(changes[0].target, None);
+
+        // 第三方 mode：不产生任何变更（第三方 APO 一律不动）。
+        let key = RegKey::open_for_write(HKEY_CURRENT_USER, TEST_ROOT).unwrap();
+        key.write_sz(
+            PKEY_FX_MODE_EFFECT_CLSID,
+            "{6861CFDC-0461-49D5-A8DF-BE5ACD02692F}",
+        )
+        .unwrap();
+        let changes = plan_takeover_for_key(&key, TEST_ROOT, InstallMode::SfxEfx, true, true)
+            .expect("接管计划应生成");
+        assert!(changes.is_empty(), "第三方 mode 不动");
+
+        drop(key);
+        let _ = crate::sys::registry::delete_tree(HKEY_CURRENT_USER, TEST_ROOT);
+    }
+
+    #[test]
+    fn fx_slot_restore_only_touches_vxapo_slots() {
+        use windows::Win32::System::Registry::HKEY_CURRENT_USER;
+
+        const TEST_ROOT: &str = r"SOFTWARE\VxAPO_Test_SlotRestore";
+        let _ = crate::sys::registry::delete_tree(HKEY_CURRENT_USER, TEST_ROOT);
+        let key = RegKey::create(HKEY_CURRENT_USER, TEST_ROOT).unwrap();
+        key.write_sz(
+            FX_SLOT_SFX_VALUE_NAME,
+            &guid_to_string(&CLSID_VXAPO_PRE_MIX),
+        )
+        .unwrap();
+        key.write_sz(
+            FX_SLOT_MFX_VALUE_NAME,
+            "{6861CFDC-0461-49D5-A8DF-BE5ACD02692F}",
+        )
+        .unwrap();
+        let changes = plan_fx_slot_restore(&key);
+        assert_eq!(changes.len(), 1, "只清理仍是 VxAPO 的槽位");
+        assert_eq!(changes[0].value_name, FX_SLOT_SFX_VALUE_NAME);
+        assert_eq!(changes[0].target, None);
+
+        drop(key);
+        let _ = crate::sys::registry::delete_tree(HKEY_CURRENT_USER, TEST_ROOT);
+    }
 }

@@ -68,30 +68,6 @@ pub(super) fn record_value_backup(
     Ok(())
 }
 
-/// 记录槽位值到事务（用于安装失败回滚）：保留原值与类型，原值不存在时回滚删除。
-pub(super) fn record_slot_backups_at(
-    root: windows::Win32::System::Registry::HKEY,
-    fx_key: &RegKey,
-    mode: InstallMode,
-    fx_path: &str,
-    tx: &mut Transaction,
-) -> Result<()> {
-    for slot in [mode.premix_slot(), mode.postmix_slot()] {
-        record_value_backup(root, fx_key, fx_path, &slot.value_name(), tx)?;
-    }
-    Ok(())
-}
-
-/// 记录槽位值到事务（HKLM 端点键）。
-pub(super) fn record_slot_backups(
-    fx_key: &RegKey,
-    mode: InstallMode,
-    fx_path: &str,
-    tx: &mut Transaction,
-) -> Result<()> {
-    record_slot_backups_at(HKEY_LOCAL_MACHINE, fx_key, mode, fx_path, tx)
-}
-
 /// 记录安装流程会改写/删除的 FxProperties 值到事务（已存在键的回滚用）。
 ///
 /// 覆盖：槽位（当前模式两个 + 其它模式将被删除的）、ProcessingModes（按模式
@@ -373,6 +349,17 @@ pub(super) fn write_default_processmode(
             }
             Ok(())
         }
+    }
+}
+
+/// 删除 FxProperties 上安装流程写入的 ProcessingModes 值（`,5/6/7`）。
+///
+/// 安装只为实际槽位写这些值：LfxGfx 不写；SfxMfx 写 5/6；SfxEfx 写 5/7。
+/// 卸载删完槽位后残留的 ProcessingModes 会指向不存在的 APO 槽位。
+pub(super) fn delete_processing_modes(fx_key: &RegKey) {
+    for pid in [5u32, 6, 7] {
+        let name = format!("{{d3993a3f-99c2-4402-b5ec-a92a0367664b}},{pid}");
+        let _ = fx_key.delete_value(&name);
     }
 }
 
