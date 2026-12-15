@@ -59,7 +59,9 @@ pub(crate) fn initialize(
         None => None,
     };
     let child_created = child.is_some();
-    *apo.child_apo.lock().unwrap_or_else(|e| e.into_inner()) = child;
+    if apo.child_apo.set(child).is_err() {
+        log::warn!("Initialize: child_apo already initialized");
+    }
 
     // 安装验证管道上报（install --verify）：先报 initialize，子 APO 创建成功
     // 再报 child_apo。无 DeviceTestPipeName 时 test_pipe 内部直接 no-op。

@@ -35,6 +35,18 @@ fn biquad_state_layout_is_16_bytes() {
     assert_eq!(std::mem::align_of::<BiquadState>(), 8);
 }
 
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn cached_fma_matches_runtime_detection() {
+    let mut filter = BiquadFilter::new(
+        BiquadCoeffs::BYPASS,
+        BiquadStructure::DirectFormIITransposed,
+    );
+    assert_eq!(filter.use_fma, std::is_x86_feature_detected!("fma"));
+    filter.initialize(48_000, &stereo_channels());
+    assert_eq!(filter.use_fma, std::is_x86_feature_detected!("fma"));
+}
+
 #[test]
 fn biquad_state_clear_after_non_finite() {
     let mut state = BiquadState::new();

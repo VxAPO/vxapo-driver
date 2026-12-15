@@ -9,6 +9,9 @@ use windows::core::ComObject;
 use crate::object::apo::ApoObject;
 use crate::object::vx_reg_props::CLSID_VXAPO_PRE_MIX;
 
+/// 串行化会改变/读取 `HOT_RELOAD_CALLS` 的用例，避免并行计数互相污染。
+static RELOAD_CALL_COUNT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// 查询并消费本用例自有重载事件的置位状态（0ms 阻塞上限）。
 /// 句柄值由该用例的对象创建并独占至 Drop，进程内无其他使用者。
 fn reload_event_signaled(raw: usize) -> bool {
@@ -262,10 +265,15 @@ fn pending_watcher_retries_are_throttled() {
     use crate::pipeline::dsp::transition::SmoothingProvider;
     use std::sync::atomic::Ordering;
 
+    let _serial = RELOAD_CALL_COUNT_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let (dir, cfg) = temp_config("pending_throttle");
     let obj = boxed_apo(&cfg);
     let apo: &ApoObject_Impl = &obj;
-    // 注入尚未结束的过渡并置 pending：目录无变更、无 RT 推进，只有 watcher 节拍。
+    start_watcher(apo).unwrap();
+    // 注入未结束的过渡并置 pending，再用重载事件唤醒 watcher；
+    // 事件先于 wait_event 置位也会被立即观察到，不依赖目录事件时序。
     {
         let mut inner = apo.mutex.lock().unwrap();
         let mut sm = SmoothingProvider::new(480);
@@ -273,20 +281,13 @@ fn pending_watcher_retries_are_throttled() {
         inner.transition = Some(sm);
         inner.pending_reload = true;
     }
-    start_watcher(apo).unwrap();
-    // 触发一次目录事件进入热重载：首次尝试看到过渡在途而置 pending，
-    // 之后无新事件，只有 watcher 的节拍重试。
-    std::fs::write(&cfg, "version = 1\n").unwrap();
+    apo.signal_reload();
     for _ in 0..100 {
         if apo.mutex.lock().unwrap().pending_reload {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
-    assert!(
-        apo.mutex.lock().unwrap().pending_reload,
-        "目录事件应把重载标记为待处理"
-    );
     let before = HOT_RELOAD_CALLS.load(Ordering::Relaxed);
     std::thread::sleep(std::time::Duration::from_millis(1000));
     let calls = HOT_RELOAD_CALLS.load(Ordering::Relaxed) - before;
@@ -300,6 +301,34 @@ fn pending_watcher_retries_are_throttled() {
         inner.transition = None;
         inner.pending_reload = false;
     }
+    drop(obj);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// 解析失败/规格未变的提前返回会清掉 pending_reload，
+/// 避免 watcher 线程对同一份未变化/损坏配置 4 次/秒无限重试。
+#[test]
+fn terminal_reload_outcomes_clear_pending_flag() {
+    let _serial = RELOAD_CALL_COUNT_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let (dir, cfg) = temp_config("clear_pending");
+    let obj = boxed_apo(&cfg);
+    obj.mutex.lock().unwrap().pending_reload = true;
+    hot_reload_impl(&obj.config_path, &obj.mutex, obj.clsid, 0);
+    assert!(
+        !obj.mutex.lock().unwrap().pending_reload,
+        "spec 未变化时应清掉 pending_reload"
+    );
+
+    std::fs::write(&cfg, "this is not valid toml [[[").unwrap();
+    obj.mutex.lock().unwrap().pending_reload = true;
+    hot_reload_impl(&obj.config_path, &obj.mutex, obj.clsid, 0);
+    assert!(
+        !obj.mutex.lock().unwrap().pending_reload,
+        "解析失败时应清掉 pending_reload"
+    );
+
     drop(obj);
     let _ = std::fs::remove_dir_all(dir);
 }

@@ -93,6 +93,30 @@ pub unsafe fn extract_format(media_type: *mut IAudioMediaType) -> Result<AudioFo
     Ok(format_from_wave_format(fmt))
 }
 
+/// 解析渲染通道掩码的兜底决策。
+///
+/// 优先采用输出格式掩码；输出掩码为 0 且输入/输出通道数相同 → 回退输入掩码；
+/// 仍为 0 → 按输出通道数取标准布局；仍为 0 → 按输入通道数取标准布局。
+/// 无标准布局的通道数（3/5/7 等）返回 0，由通道命名层按槽位补名。
+pub(crate) fn resolve_channel_mask(
+    output_mask: u32,
+    input_mask: u32,
+    input_channels: u32,
+    output_channels: u32,
+) -> u32 {
+    let mut channel_mask = output_mask;
+    if channel_mask == 0 && input_channels == output_channels {
+        channel_mask = input_mask;
+    }
+    if channel_mask == 0 {
+        channel_mask = crate::sys::audio_defs::default_channel_mask(output_channels);
+    }
+    if channel_mask == 0 {
+        channel_mask = crate::sys::audio_defs::default_channel_mask(input_channels);
+    }
+    channel_mask
+}
+
 /// 检查是否为浮点格式（WAVE_FORMAT_IEEE_FLOAT = 3）。
 ///
 /// `media_type` 为 null、或 `GetAudioFormat` 返回 null 时返回错误（不 panic）。
@@ -231,5 +255,30 @@ mod tests {
         // SAFETY: is_float_format 对空指针返回 Err，不解引用入参。
         let r = unsafe { is_float_format(std::ptr::null_mut()) };
         assert!(r.is_err());
+    }
+
+    #[test]
+    fn resolve_channel_mask_prefers_output_mask() {
+        assert_eq!(resolve_channel_mask(0x3, 0x4, 1, 2), 0x3);
+    }
+
+    #[test]
+    fn resolve_channel_mask_equal_channels_falls_back_to_input_mask() {
+        assert_eq!(resolve_channel_mask(0, 0x4, 1, 1), 0x4);
+    }
+
+    #[test]
+    fn resolve_channel_mask_uses_standard_layouts_by_channel_count() {
+        assert_eq!(resolve_channel_mask(0, 0, 2, 2), 0x3);
+        assert_eq!(resolve_channel_mask(0, 0, 2, 6), 0x3F);
+        assert_eq!(resolve_channel_mask(0, 0, 6, 2), 0x3);
+        assert_eq!(resolve_channel_mask(0, 0, 1, 1), 0x4);
+    }
+
+    #[test]
+    fn resolve_channel_mask_nonstandard_channel_count_stays_zero() {
+        assert_eq!(resolve_channel_mask(0, 0, 3, 3), 0);
+        assert_eq!(resolve_channel_mask(0, 0, 5, 5), 0);
+        assert_eq!(resolve_channel_mask(0, 0, 0, 0), 0);
     }
 }

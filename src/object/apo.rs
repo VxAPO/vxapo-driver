@@ -15,7 +15,7 @@ pub mod state;
 pub mod test_pipe;
 
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Foundation::HANDLE;
 use windows::core::Result;
@@ -65,10 +65,8 @@ pub struct ApoObject {
     #[cfg(test)]
     pub(crate) reload_event_closes: Arc<AtomicUsize>,
     /// 子 APO：Initialize 创建，失败降级 None。
-    /// Arc<Mutex>：&self 可写 + 控制线程（Initialize/Lock/Unlock）持有；
-    /// RT 路径 APOProcess 锁 inner 前短锁读取（引擎保证不重叠，无实际阻塞）。
-    /// 与 WatcherState 先例同构的字段（Arc Mutex 持有）。
-    pub(crate) child_apo: Arc<Mutex<Option<ChildApo>>>,
+    /// `OnceLock`：Initialize 写入一次；RT 路径与控制路径均经 `get()` 无锁读取。
+    pub(crate) child_apo: OnceLock<Option<ChildApo>>,
 }
 
 impl ApoObject {
@@ -87,7 +85,7 @@ impl ApoObject {
             reload_event: AtomicUsize::new(reload_event),
             #[cfg(test)]
             reload_event_closes: Arc::new(AtomicUsize::new(0)),
-            child_apo: Arc::new(Mutex::new(None)),
+            child_apo: OnceLock::new(),
         }
     }
 
@@ -219,11 +217,11 @@ impl IAudioProcessingObjectConfiguration_Impl for ApoObject_Impl {
 }
 
 // SAFETY: 引擎保证同一 ApoObject 的 COM 方法不重叠调用；跨线程访问仅经
-// `Arc<Mutex<...>>` / `AtomicU32` / `StateCell`（内部同步），`#[implement]`
+// `Arc<Mutex<...>>` / `AtomicU32` / `StateCell` / `OnceLock` 同步，`#[implement]`
 // 对象生命周期由 COM 引用计数管理。
 unsafe impl Send for ApoObject {}
-// SAFETY: 内部可变状态全部经由 `Arc<Mutex<...>>` / `AtomicU32` / `StateCell` 同步，
-// &self 接口不暴露无同步的可变访问；COM 引用计数保证对象在共享期内不被释放。
+// SAFETY: 内部可变状态全部经由 `Arc<Mutex<...>>` / `AtomicU32` / `StateCell` /
+// `OnceLock` 同步，&self 接口不暴露无同步的可变访问；COM 引用计数保证对象在共享期内不被释放。
 unsafe impl Sync for ApoObject {}
 
 // ═══ 测试 ═══

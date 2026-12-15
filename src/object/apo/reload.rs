@@ -277,21 +277,23 @@ pub(crate) fn hot_reload_impl(
         Ok(r) => r,
         Err(e) => {
             log::warn!("hot_reload: config parse failed — keeping old chain");
+            clear_pending_reload(inner);
             diag_append(&format!("RELOAD parse-fail clsid={clsid:?} err={e}"));
             return;
         }
     };
 
     // 4. spec 指纹短路（短锁内比较，避免与交换的 TOCTOU）。
-    {
+    let same = {
         let guard = inner.lock().unwrap_or_else(|e| e.into_inner());
-        let same = guard.active_spec.len() == new_spec.len()
-            && guard.active_spec.iter().zip(&new_spec).all(|(a, b)| a == b);
-        if same {
-            log::debug!("hot_reload: config unchanged — skip");
-            diag_append(&format!("RELOAD spec-same clsid={clsid:?}"));
-            return;
-        }
+        guard.active_spec.len() == new_spec.len()
+            && guard.active_spec.iter().zip(&new_spec).all(|(a, b)| a == b)
+    };
+    if same {
+        clear_pending_reload(inner);
+        log::debug!("hot_reload: config unchanged — skip");
+        diag_append(&format!("RELOAD spec-same clsid={clsid:?}"));
+        return;
     }
 
     // 5. 锁内构建 + 交换。构建成功即更新 active_spec（与 current_chain 同步）。
@@ -300,6 +302,7 @@ pub(crate) fn hot_reload_impl(
     for f in filters {
         if new_chain.add_filter(f).is_err() {
             log::warn!("hot_reload: add_filter failed — keeping old chain");
+            clear_pending_reload(inner);
             return;
         }
     }
@@ -353,6 +356,13 @@ fn mark_pending_first(guard: &mut ApoObjectInner) -> bool {
     let first = !guard.pending_reload;
     guard.pending_reload = true;
     first
+}
+
+/// 提前返回（解析失败/规格未变/add_filter 失败）时清掉待重载标记，
+/// 避免 watcher 线程按 250ms 节拍无限重试同一份无变化配置。
+fn clear_pending_reload(inner: &Arc<Mutex<ApoObjectInner>>) {
+    let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+    guard.pending_reload = false;
 }
 
 /// 测试计数：hot_reload_impl 被调用的次数（验证待重载期间的重试节拍）。

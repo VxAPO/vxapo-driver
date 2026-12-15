@@ -416,7 +416,7 @@ mod simd_df2t {
     /// # Safety
     ///
     /// `st0/st1` 必须指向已初始化的左右通道状态；`use_fma` 必须来自
-    /// `std::is_x86_feature_detected!("fma")`（false 时保证不调用 FMA 指令）。
+    /// `detect_fma()` 的缓存结果（false 时保证不调用 FMA 指令）。
     #[inline(always)]
     pub(super) unsafe fn process_sample(
         coeffs: &BiquadCoeffs,
@@ -427,8 +427,8 @@ mod simd_df2t {
         use_fma: bool,
     ) -> (f32, f32) {
         // SAFETY: SSE2 是 x86_64 基线指令集，下列 _mm_* 装载/提取在任何 x86_64
-        // 目标上均安全；step_fma 的前提由 use_fma（is_x86_feature_detected!("fma")
-        // 求得）保证；st0/st1 为已初始化的有效状态引用（见函数 Safety 契约）。
+        // 目标上均安全；step_fma 的前提由 use_fma（非 RT 路径经 detect_fma 探测
+        // 并缓存）保证；st0/st1 为已初始化的有效状态引用（见函数 Safety 契约）。
         unsafe {
             let x = _mm_set_pd(x_r as f64, x_l as f64);
             let s1 = _mm_set_pd(st1.s1, st0.s1);
@@ -483,6 +483,18 @@ pub enum BiquadStructure {
     DirectFormIITransposed,
 }
 
+/// 探测当前 CPU 是否支持 FMA（非 RT 控制路径调用，结果缓存到 `BiquadFilter`）。
+#[cfg(target_arch = "x86_64")]
+fn detect_fma() -> bool {
+    std::is_x86_feature_detected!("fma")
+}
+
+/// 非 x86_64 目标没有 FMA 分支，固定返回 false。
+#[cfg(not(target_arch = "x86_64"))]
+fn detect_fma() -> bool {
+    false
+}
+
 /// 双二阶滤波器。
 ///
 /// 对每个通道维护独立的状态。
@@ -496,6 +508,15 @@ pub struct BiquadFilter {
     structure: BiquadStructure,
     /// 通道数（initialize 时确定）。
     num_channels: usize,
+    /// 是否启用 FMA：`new` / `initialize` 在非 RT 路径探测并缓存，`process` 直接读取。
+    #[cfg_attr(
+        not(target_arch = "x86_64"),
+        expect(
+            dead_code,
+            reason = "非 x86_64 目标走标量路径，FMA 标志只在 x86_64 SIMD 分支读取"
+        )
+    )]
+    use_fma: bool,
     /// 本滤波器作用的平面通道槽位（`Channel:` 选择，空 = 顺序 0..N）。
     channel_indices: Vec<usize>,
     /// Direct Form I 状态：`x[n-1]`, `x[n-2]` per channel。
@@ -515,6 +536,7 @@ impl BiquadFilter {
             coeffs,
             structure,
             num_channels: 0,
+            use_fma: detect_fma(),
             channel_indices: Vec::new(),
             df1_x: Vec::new(),
             df1_y: Vec::new(),
@@ -585,11 +607,13 @@ impl BiquadFilter {
 }
 
 // SAFETY: process 只在 initialize 预分配的 DF1/DF2/DF2T 状态上计算，按 channel_indices
-// 读写 samples；SIMD 路径只调用 SSE2/FMA intrinsics，不分配、不取锁、不做 I/O、不 panic。
+// 读写 samples；SIMD 路径只调用 SSE2/FMA intrinsics，FMA 能力标志在控制路径缓存为
+// bool，process 内无运行时特征探测，不分配、不取锁、不做 I/O、不 panic。
 unsafe impl RtSafe for BiquadFilter {}
 
 impl Filter for BiquadFilter {
     fn initialize(&mut self, _sample_rate: u32, channel_names: &[String]) -> Option<Vec<String>> {
+        self.use_fma = detect_fma();
         if self.channel_indices.is_empty() {
             // 直接调用（无 Chain 选择）→ 顺序处理前 N 个槽位。
             self.channel_indices = (0..channel_names.len()).collect();
@@ -657,7 +681,7 @@ impl Filter for BiquadFilter {
                     let i0 = self.channel_indices[0];
                     let i1 = self.channel_indices[1];
                     if i0 != i1 && i0 < samples.len() && i1 < samples.len() {
-                        let use_fma = std::is_x86_feature_detected!("fma");
+                        let use_fma = self.use_fma;
                         let coeffs = &self.coeffs;
                         let (head, tail) = self.df2t_states.split_at_mut(1);
                         let st0 = &mut head[0];

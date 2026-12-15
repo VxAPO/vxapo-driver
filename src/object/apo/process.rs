@@ -18,7 +18,7 @@ use crate::pipeline::chain::Chain;
 use crate::pipeline::context::PipelineContext;
 use crate::pipeline::dsp::filter::{DeviceType, DspContext, ProcessingStage};
 use crate::pipeline::dsp::math::init_audio_thread;
-use crate::pipeline::format::{AudioFormat, extract_format};
+use crate::pipeline::format::{AudioFormat, extract_format, resolve_channel_mask};
 use crate::pipeline::process::{ProcessParams, process_audio, process_chain_interleaved};
 use crate::pipeline::realtime::contract::RtGuard;
 use crate::rt_assert_in_rt;
@@ -67,12 +67,7 @@ pub(crate) fn reset(apo: &ApoObject_Impl) -> Result<()> {
 /// 分区块已缩至 32 采样（≈0.67ms），隐藏延迟不会造成可闻慢放；
 /// 向引擎上报延迟会导致帧协商错位/无声（实证），因此不上报。
 pub(crate) fn get_latency(apo: &ApoObject_Impl) -> Result<i64> {
-    if let Some(child) = apo
-        .child_apo
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-    {
+    if let Some(child) = apo.child_apo.get().and_then(|c| c.as_ref()) {
         return Ok(child.get_latency());
     }
     // 延迟不上报引擎（实证：上报会触发帧协商错位/播放卡住，已回退）。
@@ -196,19 +191,15 @@ pub(crate) fn lock_for_process(
     let format = extract_descriptor_format(input_descriptor)?;
     let output_format = extract_descriptor_format(output_descriptor)?;
 
-    // render 掩码语义：channelMask = out 格式掩码；out 掩码为 0 且 in/out 通道数
-    // 相同 → 回退输入掩码；仍为 0 → 按输出通道数取标准布局兜底（无标准布局时
-    // 由 get_channel_names 生成位置名）。
-    let mut channel_mask = output_format.channel_mask;
-    if channel_mask == 0 && format.channels == output_format.channels {
-        channel_mask = format.channel_mask;
-    }
-    if channel_mask == 0 {
-        channel_mask = crate::sys::audio_defs::default_channel_mask(output_format.channels);
-    }
-    if channel_mask == 0 {
-        channel_mask = crate::sys::audio_defs::default_channel_mask(format.channels);
-    }
+    // 通道掩码兜底决策：优先输出掩码；输出掩码为 0 且输入/输出通道数相同
+    // → 回退输入掩码；仍为 0 → 按输出通道数取标准布局兜底（无标准布局时
+    // 由 get_channel_names 生成位置名）。分支见 `resolve_channel_mask`。
+    let channel_mask = resolve_channel_mask(
+        output_format.channel_mask,
+        format.channel_mask,
+        format.channels,
+        output_format.channels,
+    );
 
     // Step 2: 构建 PipelineContext + DspContext。
     let pipeline_context = PipelineContext {
@@ -395,12 +386,7 @@ pub(crate) fn lock_for_process(
 
     // Step 6b：子 APO LockForProcess 委托（失败不阻塞父）。
     // 对齐 EAPO 341-347：childCfg->LockForProcess 结果仅 Trace 不 return。
-    if let Some(child) = apo
-        .child_apo
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-    {
+    if let Some(child) = apo.child_apo.get().and_then(|c| c.as_ref()) {
         // SAFETY: 父描述符指针从引擎传入（只读语义）；child API 用可变指针仅因
         // windows-rs 绑定如此（描述符数组在调用期间有效且不被 child 修改）。
         unsafe {
@@ -439,12 +425,7 @@ pub(crate) fn unlock_for_process(apo: &ApoObject_Impl) -> Result<()> {
         .map_err(|e| windows::core::Error::from(HRESULT::from(e)))?;
 
     // 子 APO UnlockForProcess 委托，失败不阻塞父解锁。
-    if let Some(child) = apo
-        .child_apo
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-    {
+    if let Some(child) = apo.child_apo.get().and_then(|c| c.as_ref()) {
         let hr = child.unlock_for_process();
         if hr.0 != 0 {
             log::warn!("child APO UnlockForProcess failed");
@@ -616,12 +597,8 @@ impl ApoObject {
         // D1：childRT->APOProcess **前置每帧一次**。
         // 双链共享同一份 child 输出作输入；child 不在 current/outgoing 任一链内。
         // 锁 inner **前**调（child 是独立 COM 对象，持 inner 锁调它会形成循环依赖）。
-        if let Some(child) = self
-            .child_apo
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-        {
+        // child 经 `OnceLock::get()` 无锁读取，RT 每帧路径不取 child 互斥锁。
+        if let Some(child) = self.child_apo.get().and_then(|c| c.as_ref()) {
             // SAFETY: 引擎保证 pp_inputs/pp_outputs 有效（APOProcess 契约）。
             unsafe { child.apo_process(num_input, pp_inputs, num_output, pp_outputs) };
             // CalcInputFrames 是引擎按需调用的 COM 查询（纯读 atomic、无副作用），
