@@ -14,6 +14,16 @@
 
 ## 历史修复背景（自注释转存）
 
+- **RT 诊断去时钟**：`last_calls` 首列改为同一锁定周期内从 1 起递增的调用序号
+   `seq`，记录路径不读系统时钟；`hot_secs` 改为 `hot_call_seq`，日志输出
+   `hot=(out,in,call)`；删除 `rt_max_call_ms` 与 `rt_diag_secs` 字段。`reload_event` 改为
+   `ApoObject` 字段并随对象存续，`Drop` 先停 watcher 再关闭一次；`RtSafe` 接入 `Filter` /
+   `Chain::process` 生产路径并以编译期断言固定 `Chain` 与全部内置滤波器。
+- **快照基线恢复 API 与注册表常量**：facade 导出
+   `RestoreReport`、`restore_snapshot_baseline`、`parse_snapshot_guid`、
+   `VXAPO_REG_ROOT`、`DEVICE_TEST_PIPE_VALUE`、`clsid_inproc_server_path`、
+   `audio_engine_apo_path`，facade 共 16 条 `pub use` / 48 个条目。
+
 - **聚合模式（无声根因）**：Windows 引擎强制以聚合模式（`pUnkOuter` 非空）创建 APO。
   拒绝聚合、或对多个接口返回同一个 this（vtable 错位），都会让引擎静默弃用对象
   （完全无声）。现由 `object/apo/aggregate.rs` 提供 EAPO 同款 NonDelegating 语义与

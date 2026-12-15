@@ -94,8 +94,8 @@ rustfmt 的输出随版本漂移。**不要**把升级和格式化混在一起�
 ## 7. 质量基线（改动前后都不得回退）
 
 ```sh
-cargo test                                   # 492 passed; 0 failed; 1 ignored
-cargo test --release                         # 482 passed; 0 failed; 1 ignored
+cargo test                                   # 567 passed; 0 failed; 1 ignored
+cargo test --release                         # 557 passed; 0 failed; 1 ignored
 cargo clippy --all-targets -- -D warnings    # 退出码 0
 cargo fmt --all -- --check                   # 退出码 0
 ```
@@ -116,8 +116,26 @@ cargo fmt --all -- --check                   # 退出码 0
 
 ## 8. 公开 API 只经 `lib.rs` 的 facade
 
-**所有模块都是 `pub(crate)`**，对外只经 `src/lib.rs` 末尾的 facade（14 条 `pub use`，41 个对外条目）
+**所有模块都是 `pub(crate)`**，对外只经 `src/lib.rs` 末尾的 facade（16 条 `pub use`，48 个对外条目）
 暴露：`pub(crate) mod pipeline;` … + `pub use crate::pipeline::dsp::specs::{...}`。
+
+facade 导出清单（按 `pub use` 分组）：
+
+| 来源模块 | 条目 |
+|---|---|
+| `install/audiodg` | `ensure_audio_service_running`、`restart_audio_service_wait`、`start_audio_service_with_dependents`、`stop_audio_service`、`stop_audio_service_with_dependents`、`wait_for_audiodg_exit` |
+| `install/device/endpoint` | `EndpointInfo`、`EndpointState`、`Flow` |
+| `install/device/format` | `AudioFormat` |
+| `install/device/info` | `DeviceInfo`、`detect_mode_for_guid`、`enumerate_devices`、`find_endpoint_path` |
+| `install/device/slots` | `ChildApoKind`、`InstallMode`、`SlotValue`、`child_apo_key_exists`、`read_child_apo_guid` |
+| `install/device/stale` | `MigrationReport`、`StaleInstall`、`cleanup_orphan`、`fix_config_acl`、`list_stale_installs`、`snapshot_dir` |
+| `object/apo/config` | `device_config_path` |
+| `pipeline/dsp/specs` | `EffectParamSpec`、`EffectSpec`、`effect_param_specs` |
+| `install/selector/operation` | `InstallConfig`、`RestoreReport`、`install_endpoint`、`migrate_install`、`restore_snapshot_baseline`、`uninstall_endpoint`、`write_install_config` |
+| `object/dll_exports`、`object/vx_reg_props` | `register_apo_with_path`、`CLSID_VXAPO_POST_MIX`、`CLSID_VXAPO_PRE_MIX` |
+| `sys/com/prelude`、`sys/registry` | `guid_to_string`、`RegKey`、`RegValue` |
+| `sys/reg_paths` | `VXAPO_REG_ROOT`、`DEVICE_TEST_PIPE_VALUE`、`clsid_inproc_server_path`、`audio_engine_apo_path` |
+| `utils/guid`、`utils/vx_error` | `parse_snapshot_guid`、`VxApoError` |
 
 **新增对外 API 必须同时在此登记**（`lib.rs` 顶部已注明），否则实现细节会随模块路径泄漏。
 
@@ -169,16 +187,43 @@ cargo fmt --all -- --check                   # 退出码 0
 
 ## 10. RT-safety 契约已接入生产路径（规范 4.7）
 
-`pipeline/realtime/contract.rs` 的契约**已在生产路径生效**（此前是未接线的死设施）：
+`pipeline/realtime/contract.rs` 的契约**已在生产路径生效**：
 
 | 侧 | 位置 | 机制 |
 |---|---|---|
-| RT 入口 | `object/apo/process.rs::apo_process` | 创建 `RtGuard` 建立 RT 上下文 |
-| RT 核心 | `apo_process_inner` | `rt_assert_in_rt!` — 只允许经 RT 入口调用 |
+| RT 入口 | `object/apo/process.rs::apo_process` | 创建 `RtGuard`，建立线程局部、深度计数的 RT 上下文 |
+| RT 核心 | `apo_process_inner` | `rt_assert_in_rt!`：只允许经 RT 入口调用 |
 | 非 RT | `object/apo/reload.rs::hot_reload_impl`（取锁 / 文件 I/O） | `rt_require_non_rt!` |
+| 实时可达类型 | `Filter` trait 上界 `RtSafe`；`Chain` 与全部内置滤波器 | `unsafe impl RtSafe` + `rt_safe_compile_time_witnesses` 编译期断言 |
 
-release 下全部编译为空操作（零开销）。**改动这两条路径时注意**：若在 RT 路径上引入
-取锁、分配或 I/O，debug 构建会**当场 panic**——这是设计意图，不是 bug。
+`RtSafe` 约束**实时可达方法**（经 `Filter::process` 与 `Chain::process` 到达的方法）：只做
+数值计算与状态更新，只访问自身状态、预分配的只读数据与调用方传入的切片，不分配、不取锁、
+不做 I/O、不 panic，并且只调用同样满足约束的方法。`new` / `initialize` /
+`set_channel_indices` / `fixed_channel_indices` / `reset` 是控制路径方法，可分配临时缓冲与
+状态。`RtCopy` 约束 `Copy` 且字段均为 `RtSafe` 的值语义类型（`f32` / `f64` / 整数 / `bool`）。
+
+**已知边界**：`apo_process_inner` 每帧仍取 `child_apo` 互斥锁与 `ApoObjectInner` 互斥锁，
+并在锁内完成过渡混音、重载触发与统计；`RtSafe` 不覆盖这两次对象胶水层取锁，文档不得把
+整帧描述为无锁。debug 断言只在显式调用 `rt_assert_in_rt!` / `rt_require_non_rt!` 的位置
+生效，不是对所有取锁的自动拦截；release 下断言编译为空操作（零开销）。
+
+### RT 诊断日志口径（`object/apo/process.rs`）
+
+`UnlockForProcess` 输出一行 `UNLOCK` 日志：
+
+- `calls=[(seq,frames,in_flags,in_peak,out_flags,out_peak) ...]`：最近 8 次调用。首列 `seq`
+  是同一锁定周期内从 1 起逐次递增的调用序号，由 RT 侧 `last_call_idx + 1` 自维护，不读
+  系统时钟。
+- `hot=(out,in,call)`：锁定周期内输出峰值高水位、对应帧的输入峰值与调用序号
+  （`hot_call_seq`）。
+- `silent_dirty=(calls,max_in)`：输入标为 `BUFFER_SILENT` 但峰值超过 `1e-3` 的调用次数与
+  最大输入峰值。
+- `clamped=(normal,rt)`：帧数截断计数。
+- 日志不含 `rt_max_ms` / `rt_max_call_ms` / `hot_secs` / `rt_diag_secs` 字段。
+
+`reload_event` 是 `ApoObject` 的字段（`AtomicUsize` 原子镜像），`ApoObject::new` 创建，
+随对象存续；RT 侧 `signal_reload` 只做原子读与 `SetEvent`，watcher 周期借用同一句柄；
+`Drop` 先停 watcher 并 join，再经 `close_reload_event` 关闭一次，重复关闭无副作用。
 
 ### 两个已修的历史缺陷（勿回退）
 
