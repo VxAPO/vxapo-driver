@@ -535,7 +535,6 @@ impl BiquadFilter {
     }
 
     /// 重置状态（延迟线清零）。
-    #[cfg(test)]
     pub fn reset_state(&mut self) {
         for s in self.df1_x.iter_mut() {
             *s = [0.0; 2];
@@ -693,6 +692,10 @@ impl Filter for BiquadFilter {
 
     fn latency(&self) -> u32 {
         0 // biquad 无固有延迟
+    }
+
+    fn reset(&mut self) {
+        self.reset_state();
     }
 }
 

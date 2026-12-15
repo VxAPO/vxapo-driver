@@ -125,6 +125,12 @@ impl Filter for LoudnessFilter {
     fn set_channel_indices(&mut self, indices: &[usize]) {
         self.channel_indices = indices.to_vec();
     }
+
+    fn reset(&mut self) {
+        for bq in self.biquads.iter_mut() {
+            bq.reset();
+        }
+    }
 }
 
 /// 简化的 ISO 226 曲线近似。
@@ -253,6 +259,23 @@ mod tests {
         assert!(iso_226_approx(10000.0, 40.0) < 0.0);
         // 参考级：平直。
         assert_eq!(iso_226_approx(50.0, 0.0), 0.0);
+    }
+
+    /// 喂大信号后 reset，再喂零输出全零（等响 biquad 状态已清）。
+    #[test]
+    fn reset_clears_biquad_state() {
+        let mut filter = LoudnessFilter::new(40.0, 80.0);
+        filter.initialize(48000, &stereo_names());
+        let mut loud = vec![vec![0.8f32; 256]; 2];
+        filter.process(&mut loud, 256);
+        filter.reset();
+        let mut zeros = vec![vec![0.0f32; 256]; 2];
+        filter.process(&mut zeros, 256);
+        for ch in &zeros {
+            for &v in ch {
+                assert!(v.abs() < 1e-12, "reset 后应全零，got {v}");
+            }
+        }
     }
 
     /// 40 phon / 80 phon 参考的滤波器把 50 Hz 正弦放大，且参考级输出等于输入。
