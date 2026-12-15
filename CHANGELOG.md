@@ -7,8 +7,6 @@
 
 - **loudness**：当前为简化实现（1/3 倍频程 GraphicEq 近似 ISO 226 等响曲线），
   完整 ISO 226 查表 + 曲线拟合待实现。
-- **长 FIR 分块卷积**：`pipeline/dsp/math.rs::CONVOLUTION_PARTITION_SIZE` 已定义，
-  分块卷积处理待接入。
 - **biquad 平滑过渡**：`BiquadFilter::set_coeffs` 现为立即切换，参数变化时的平滑过渡待实现。
 - **windows-rs 升级**：`DllGetClassObject` 与测试中的 vtable 直调（QI / Release）受
   windows-interface 0.59.3 跨模块方法不可见限制；升级后改用类型化调用

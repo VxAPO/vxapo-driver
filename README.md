@@ -26,8 +26,8 @@ COM/APO 约定而不绕开它们。** 本节只列做法与可核验位置。
 | 按标准 APO 契约实现并被引擎加载 | 实现 `IAudioProcessingObject` / `…RT` / `IAudioFormat` / `IPropertyStore`，在聚合模式（`pUnkOuter` 非空）下工作；导出 `DllGetClassObject` / `DllRegisterServer`，自维护实例与锁计数以支撑 `DllCanUnloadNow` | `object/apo/`、`object/dll_exports.rs`；注册项 `HKLM\SOFTWARE\…\AudioEngine\AudioProcessingObjects\{CLSID}` |
 | 安装/卸载走事务，并带安装后自检 | `install --verify`：停/启音频服务 → `CoCreateInstance` → `GetMixFormat` → `Initialize` → `test_pipe` 回环；卸载后槽位与 `childApoKeyExists` 复原，设备配置与起始逐字节一致 | `install/selector/operation.rs`；CLI `vxapo-cli install --verify` |
 | 用 windows-rs 类型化绑定代替手写 COM 样板 | APO 接口取自 windows-rs 0.62 `Win32::Media::Audio::Apo`（含 `*_Impl` traits）；`ClassFactory` 由 `#[implement]` 生成 vtable 与引用计数 | `object/factory.rs` |
-| `unsafe` 收敛在 FFI 边界并逐处注明 | 457 处 / 27 个文件（截至 2026-11-13；大头在 `aggregate.rs`、`audiodg.rs`、`child.rs`、`process.rs`、`factory.rs`），配 352 处 `// SAFETY:` 说明；唯一手写 vtable 偏移在 COM 聚合外壳（引擎要求多接口固定 offset 布局），该处注明布局依据 | `src/`（搜索 `unsafe`）、`object/apo/aggregate.rs` |
-| 实时约束写进类型系统 | `unsafe trait RtSafe` / `RtCopy` 约束「无分配、无锁、无 I/O、无 panic」；`RealtimeContext` 为零尺寸编译期见证；发布构建 `panic = "abort"`；链上零分配 | `pipeline/realtime/` |
+| `unsafe` 收敛在 FFI 边界并逐处注明 | 475 处 / 26 个文件（大头在 `aggregate.rs`、`audiodg.rs`、`child.rs`、`process.rs`、`factory.rs`），配 369 处 `// SAFETY:` 说明；唯一手写 vtable 偏移在 COM 聚合外壳（引擎要求多接口固定 offset 布局），该处注明布局依据 | `src/`（搜索 `unsafe`）、`object/apo/aggregate.rs` |
+| 实时约束写进类型系统 | `unsafe trait RtSafe` / `RtCopy` 约束「无分配、无锁、无 I/O、无 panic」；`RealtimeContext` 为零尺寸编译期见证，RT 入口创建 `RtGuard` 建立 RT 上下文；发布构建 `panic = "abort"`；链上零分配 | `pipeline/realtime/` |
 | 以测试与告警作为回归基线 | **492** 个测试（release 482）；`cargo build` 与 `cargo build --tests` 均 0 告警；`cargo clippy --all-targets -- -D warnings` 退出码 0 | `cargo test`、`cargo build --tests`、`cargo clippy` |
 
 ## 2 · 与 Equalizer APO 的差异
@@ -45,7 +45,7 @@ COM/APO 约定而不绕开它们。** 本节只列做法与可核验位置。
 | 配置热重载 | `notificationThread`：`FindNextChangeNotification` 后 `WaitFor`，以 10 ms 窗口合并编辑器「写临时文件 + rename」 | `config/watcher.rs` 同构：事件驱动（非轮询）+ 10 ms 去重 + `spec()` 指纹幂等跳过 |
 | 安装后自检 | `CoCreateInstance` 验证 | 同一机制，扩展为「停/启服务 → `CoCreateInstance` → `GetMixFormat` → `Initialize` → `test_pipe`」闭环 |
 | 停服与管道权限 | `ServiceHelper` 停/启序；管道 DACL 授予 `Everyone` | 同款停服序与 DACL |
-| 卷积与延迟 | GraphicEQ：对数频率插值 + 最小相位 FIR + 1024 点直接时域卷积；分块卷积 `libHybridConv`；无 child 时 `GetLatency` 返回 0 | 同思路：`< 200 Hz` IIR（RBJ）、`≥ 200 Hz` 线性相位 FIR，> 2048 抽头改分块 FFT；延迟上报见 §9 |
+| 卷积与延迟 | GraphicEQ：对数频率插值 + 最小相位 FIR + 1024 点直接时域卷积；分块卷积 `libHybridConv`；无 child 时 `GetLatency` 返回 0 | 同思路：`< 200 Hz` IIR（RBJ）、`≥ 200 Hz` 最小相位 FIR，> 2048 抽头改分块 FFT；`wide` 的分频为线性相位 FIR；延迟上报见 §9 |
 | 设备状态判定 | `DEVICE_STATE_DISABLED` / `DEVICE_STATE_NOTPRESENT` | `is_disabled()` / `is_unplugged()` 同判定 |
 | 许可 | GPL-2.0（© Jonas Thedering） | GPL-3.0-or-later，独立实现，不含 EAPO 代码 |
 
@@ -71,7 +71,8 @@ driver 内部按实时性划分为两条路径。
 实时性由类型系统表达，不依赖约定：
 
 - `unsafe trait RtSafe` / `RtCopy` 规定：实现者的每个 `&self` / `&mut self` 方法都不得分配
-  内存、不得加锁、不得做 I/O、不得 panic。全部 DSP 滤波器满足这条约束。
+  内存、不得加锁、不得做 I/O、不得 panic。生产链上的滤波器按此约束实现；`RtSafe` 目前没有
+  实现者，约束由 `RtCopy` 与 RT 入口的 `RtGuard` 承担。
 - `RealtimeContext` 是零尺寸见证类型。它没有字段，也没有用户可达的构造函数，RT harness
   按引用传递它。它出现在调用栈上，就表示「这份配置服务于实时路径」。这样，运行时断言
   前移为编译期约束。
@@ -98,7 +99,7 @@ driver 内部按实时性划分为两条路径。
 
 | 效果器 | 实现 |
 |---|---|
-| `peq` | 混合 PEQ：`fc < 200 Hz` 走 IIR（RBJ 双线性），`≥ 200 Hz` 走线性相位 FIR；高采样率 / 长 IR 走分块 FFT；≤ 31 段，支持 peaking / low_shelf / high_shelf / low_pass / high_pass |
+| `peq` | 混合 PEQ：`fc < 200 Hz` 走 IIR（RBJ 双线性），`≥ 200 Hz` 走最小相位 FIR；高采样率 / 长 IR 走分块 FFT；≤ 31 段，支持 peaking / low_shelf / high_shelf / low_pass / high_pass |
 | `preamp` | 基准电平增益（-120..+48 dB），峰值对齐 |
 | `aural` | 谐波激励器：二阶 Butterworth 高通提取频段 → 电平无关软饱和（tanh 奇次 + 半波整流偶次，DC 阻断）→ 湿干混合 |
 | `reverb` | Dattorro 板式混响：4 级 AllPass 扩散 + 双槽交叉反馈环路（调制 AllPass → 主延迟 → 槽内滤波 → 扩散 → 尾延迟）+ 14 抽头输出；房间大小 / 衰减 / 阻尼 / 带宽 / 密度 / 预延迟 / 调制可调 |
@@ -241,8 +242,8 @@ them.** This section lists the practices and where each can be checked.
 | Implements the standard APO contracts and is loaded by the engine | Implements `IAudioProcessingObject` / `…RT` / `IAudioFormat` / `IPropertyStore`, works in aggregated mode (`pUnkOuter` non-null); exports `DllGetClassObject` / `DllRegisterServer` and tracks instance/lock counts for `DllCanUnloadNow` | `object/apo/`, `object/dll_exports.rs`; registry entry `HKLM\SOFTWARE\…\AudioEngine\AudioProcessingObjects\{CLSID}` |
 | Install/uninstall as transactions with a post-install self-check | `install --verify`: stop/start audio service → `CoCreateInstance` → `GetMixFormat` → `Initialize` → `test_pipe`; after uninstall the slots and `childApoKeyExists` are restored and the device config is byte-identical to its starting state | `install/selector/operation.rs`; CLI `vxapo-cli install --verify` |
 | Typed windows-rs bindings instead of hand-written COM plumbing | APO interfaces from windows-rs 0.62 `Win32::Media::Audio::Apo` (incl. `*_Impl` traits); `ClassFactory` uses `#[implement]` for vtables and reference counting | `object/factory.rs` |
-| `unsafe` confined to the FFI boundary, documented per site | 457 occurrences / 27 files (as of 2026-11-13; mostly `aggregate.rs`, `audiodg.rs`, `child.rs`, `process.rs`, `factory.rs`) with 352 `// SAFETY:` notes; the only hand-written vtable offsets are in the COM aggregate shell (the engine requires fixed multi-interface offsets there), with the layout rationale documented on site | `src/` (search `unsafe`), `object/apo/aggregate.rs` |
-| Real-time constraints encoded in the type system | `unsafe trait RtSafe` / `RtCopy` require no allocation, no locking, no I/O and no panics; `RealtimeContext` is a zero-sized compile-time witness; release builds use `panic = "abort"`; zero-allocation chain | `pipeline/realtime/` |
+| `unsafe` confined to the FFI boundary, documented per site | 475 occurrences / 26 files (mostly `aggregate.rs`, `audiodg.rs`, `child.rs`, `process.rs`, `factory.rs`) with 369 `// SAFETY:` notes; the only hand-written vtable offsets are in the COM aggregate shell (the engine requires fixed multi-interface offsets there), with the layout rationale documented on site | `src/` (search `unsafe`), `object/apo/aggregate.rs` |
+| Real-time constraints encoded in the type system | `unsafe trait RtSafe` / `RtCopy` require no allocation, no locking, no I/O and no panics; `RealtimeContext` is a zero-sized compile-time witness and the RT entry creates `RtGuard` to mark RT context; release builds use `panic = "abort"`; zero-allocation chain | `pipeline/realtime/` |
 | Tests and warning-free builds as the regression baseline | **492** tests (release 482); `cargo build` and `cargo build --tests` report zero warnings; `cargo clippy --all-targets -- -D warnings` exits 0 | `cargo test`, `cargo build --tests`, `cargo clippy` |
 
 ## 2 · Differences from Equalizer APO
@@ -260,7 +261,7 @@ different routes. Only the **differences** are listed.
 | Config hot reload | `notificationThread`: `FindNextChangeNotification` + `WaitFor` with a 10 ms window to merge the editor's "temp file + rename" | `config/watcher.rs` mirrors it: event-driven (not polling), 10 ms dedup, idempotent skip via the `spec()` fingerprint |
 | Post-install self-check | `CoCreateInstance` validation | Same mechanism, extended into a loop: stop/start service → `CoCreateInstance` → `GetMixFormat` → `Initialize` → `test_pipe` |
 | Service control and pipe ACL | `ServiceHelper` stop/start sequence; pipe DACL grants `Everyone` | Same sequence and DACL |
-| Convolution and latency | GraphicEQ: logarithmic frequency interpolation, minimum-phase FIR, 1024-point direct convolution; `libHybridConv` for partitioned convolution; `GetLatency` returns 0 with no child | Same approach: IIR (RBJ) below 200 Hz, minimum-phase FIR at/above 200 Hz, partitioned FFT above 2048 taps; latency reporting in §9 |
+| Convolution and latency | GraphicEQ: logarithmic frequency interpolation, minimum-phase FIR, 1024-point direct convolution; `libHybridConv` for partitioned convolution; `GetLatency` returns 0 with no child | Same approach: IIR (RBJ) below 200 Hz, minimum-phase FIR at/above 200 Hz, partitioned FFT above 2048 taps; `wide` uses a linear-phase FIR crossover; latency reporting in §9 |
 | Device state | `DEVICE_STATE_DISABLED` / `DEVICE_STATE_NOTPRESENT` | `is_disabled()` / `is_unplugged()` with the same checks |
 | License | GPL-2.0 (© Jonas Thedering) | GPL-3.0-or-later, independent implementation, no EAPO code |
 
@@ -290,7 +291,8 @@ The type system expresses real-time safety. It does not depend on convention:
 
 - `unsafe trait RtSafe` / `RtCopy` require that every `&self` / `&mut self` method of an
   implementor allocates no memory, acquires no lock, performs no I/O and does not panic.
-  Every DSP filter satisfies this constraint.
+  Production filters follow this constraint; `RtSafe` currently has no implementor, and the
+  constraint is carried by `RtCopy` and by the `RtGuard` at the RT entry.
 - `RealtimeContext` is a zero-sized witness. It has no fields and no user-reachable
   constructor, and the RT harness passes it by reference. Its presence on the call path
   means "this configuration serves the real-time path". It moves runtime assertions to
@@ -328,7 +330,7 @@ The type system expresses real-time safety. It does not depend on convention:
 
 | Effect | Implementation |
 |---|---|
-| `peq` | Hybrid PEQ: IIR (RBJ bilinear) below 200 Hz, linear-phase FIR at/above 200 Hz; partitioned FFT for high sample rates / long IRs; ≤ 31 bands; peaking / low_shelf / high_shelf / low_pass / high_pass |
+| `peq` | Hybrid PEQ: IIR (RBJ bilinear) below 200 Hz, minimum-phase FIR at/above 200 Hz; partitioned FFT for high sample rates / long IRs; ≤ 31 bands; peaking / low_shelf / high_shelf / low_pass / high_pass |
 | `preamp` | Reference-level gain (-120..+48 dB), peak alignment |
 | `aural` | Harmonic exciter: 2nd-order Butterworth high-pass → level-independent soft saturation (odd-order tanh + half-wave-rectified even order, DC-blocked) → wet/dry mix |
 | `reverb` | Dattorro plate reverb: 4-stage AllPass diffusion plus dual cross-coupled feedback loops (modulated AllPass → main delay → in-loop filtering → diffusion → tail delay) with 14-tap output; room size / decay / damping / bandwidth / density / pre-delay / modulation |
