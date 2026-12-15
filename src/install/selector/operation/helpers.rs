@@ -149,8 +149,10 @@ pub(super) fn read_original_apo_guids(
 /// 独立安装信息区中的「被覆盖槽位」备份值名。
 ///
 /// install 覆盖 PreMix/PostMix 槽位前，把「原槽位值 + 原槽位名」备份到信息区
-/// （EAPO 源码 DeviceAPOInfo.cpp C 节同款 per-device 备份行为）。uninstall 时
-/// 按此恢复被覆盖的第三方 APO（EAPO 等），否则快照恢复后槽位变 NoValue。
+/// （EAPO 源码 DeviceAPOInfo.cpp C 节同款 per-device 备份行为）。
+/// `uninstall_endpoint` 只移除 VxAPO CLSID 槽位并删除信息区；槽位原值写回由
+/// CLI 的 `verify/rollback.rs`（整轮安装失败回滚）与驱动 API
+/// `restore_snapshot_baseline`（快照基线恢复）承担。
 pub(super) const BACKUP_PREMIX_SLOT: &str = "PreMixSlot";
 pub(super) const BACKUP_POSTMIX_SLOT: &str = "PostMixSlot";
 pub(super) const BACKUP_PREMIX_SLOT_VALUE: &str = "PreMixSlotValue";
@@ -161,7 +163,8 @@ pub(super) const BACKUP_POSTMIX_SLOT_VALUE: &str = "PostMixSlotValue";
 /// - 保留的原始 APO GUID → `HKLM\SOFTWARE\VxAPO\Child APOs\{deviceGuid}\
 ///   {PreMixChild|PostMixChild}`（与运行期 `object/child.rs` /
 ///   `slots::read_child_apo_guid` 读取路径一致）。
-/// - 被覆盖前的槽位名 → `{PreMixSlot|PostMixSlot}`（uninstall 恢复槽位值用）。
+/// - 被覆盖前的槽位名 → `{PreMixSlot|PostMixSlot}`（记录安装覆盖前的槽位名，
+///   供 stale 迁移检测读取）。
 /// - 设备稳定身份 → `{DeviceInstanceId|DeviceHardwareIds|DeviceProductName|
 ///   EndpointHistory}`（`identity.rs`；Windows 重排端点 GUID 后靠它把新 GUID
 ///   认回同一设备，见 `stale.rs` 分层匹配）。
@@ -196,8 +199,8 @@ pub(super) fn write_child_apo_config(
         info.write_sz(ChildApoKind::PostMix.value_name(), &guid_to_string(&g))?;
     }
 
-    // 被覆盖槽位名备份（无论是否有 child，都要记：uninstall 需要知道删哪个槽位、
-    // 恢复时写回哪个槽位；写 VxAPO 前槽位还是原 APO，此刻读即原值）。
+    // 被覆盖槽位名备份（无论是否有 child 都记录；写入 VxAPO 前槽位仍是原 APO，
+    // 此刻读取即原值，记录供迁移检测与事后审计使用）。
     info.write_sz(
         BACKUP_PREMIX_SLOT,
         &config.install_mode.premix_slot().value_name(),
@@ -207,8 +210,8 @@ pub(super) fn write_child_apo_config(
         &config.install_mode.postmix_slot().value_name(),
     )?;
 
-    // 被覆盖槽位原值备份（**无条件**：uninstall 恢复槽位必须用它把 EAPO 等
-    // 第三方 APO 写回；child GUID 只在保留时写，原值备份始终写）。
+    // 被覆盖槽位原值备份（**无条件**记录：写 VxAPO 前槽位仍是原第三方 APO，
+    // 原值始终写入；child GUID 只在保留时写）。
     if let SlotValue::Guid(g) = read_slot_value(fx_key, config.install_mode.premix_slot()) {
         info.write_sz(BACKUP_PREMIX_SLOT_VALUE, &guid_to_string(&g))?;
     }

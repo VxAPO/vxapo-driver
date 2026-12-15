@@ -94,8 +94,8 @@ rustfmt 的输出随版本漂移。**不要**把升级和格式化混在一起�
 ## 7. 质量基线（改动前后都不得回退）
 
 ```sh
-cargo test                                   # 567 passed; 0 failed; 1 ignored
-cargo test --release                         # 557 passed; 0 failed; 1 ignored
+cargo test                                   # 579 passed; 0 failed; 1 ignored
+cargo test --release                         # 569 passed; 0 failed; 1 ignored
 cargo clippy --all-targets -- -D warnings    # 退出码 0
 cargo fmt --all -- --check                   # 退出码 0
 ```
@@ -202,10 +202,10 @@ facade 导出清单（按 `pub use` 分组）：
 `set_channel_indices` / `fixed_channel_indices` / `reset` 是控制路径方法，可分配临时缓冲与
 状态。`RtCopy` 约束 `Copy` 且字段均为 `RtSafe` 的值语义类型（`f32` / `f64` / 整数 / `bool`）。
 
-**已知边界**：`apo_process_inner` 每帧仍取 `child_apo` 互斥锁与 `ApoObjectInner` 互斥锁，
-并在锁内完成过渡混音、重载触发与统计；`RtSafe` 不覆盖这两次对象胶水层取锁，文档不得把
-整帧描述为无锁。debug 断言只在显式调用 `rt_assert_in_rt!` / `rt_require_non_rt!` 的位置
-生效，不是对所有取锁的自动拦截；release 下断言编译为空操作（零开销）。
+**已知边界**：`child_apo` 经 `OnceLock::get()` 无锁读取；`apo_process_inner` 每帧仍取
+`ApoObjectInner` 互斥锁，并在锁内完成过渡混音、重载触发与统计；`RtSafe` 不覆盖这次
+对象胶水层取锁，文档不得把整帧描述为无锁。debug 断言只在显式调用 `rt_assert_in_rt!` /
+`rt_require_non_rt!` 的位置生效，不是对所有取锁的自动拦截；release 下断言编译为空操作（零开销）。
 
 ### RT 诊断日志口径（`object/apo/process.rs`）
 

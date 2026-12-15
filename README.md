@@ -85,11 +85,11 @@ driver 内部按实时性划分为两条路径。
 - 非规格化值防护：RT 入口设置硬件 FTZ/DAZ（`math.rs`）。输出端用 `is_finite` 兜底。
 - 处理链零分配：`buffer` / `interleave` / `ring` 在初始化阶段预分配。链随后逐帧复用它们。
 - 发布构建启用 `panic = "abort"`。RT 路径上不存在可触发 unwind 的调用。
-- **已知边界**：`apo_process_inner` 每帧仍先取 `child_apo` 互斥锁、再取 `ApoObjectInner`
-  互斥锁，并在锁内完成过渡混音、重载触发与调用统计。`RtSafe` 覆盖的是滤波器链与
-  `Chain::process`，不覆盖对象胶水层的这两次取锁；重型链析构、文件 I/O 与落盘由控制线程
-  在锁外或锁内统一完成。debug 构建的 RT 上下文断言在显式调用 `rt_require_non_rt!` /
-  `rt_assert_in_rt!` 的位置生效，不是对所有取锁的自动拦截。
+- **已知边界**：`child_apo` 经 `OnceLock::get()` 无锁读取；`apo_process_inner` 每帧仍取
+  `ApoObjectInner` 互斥锁，并在锁内完成过渡混音、重载触发与调用统计。`RtSafe` 覆盖的是
+  滤波器链与 `Chain::process`，不覆盖对象胶水层的这次取锁；重型链析构、文件 I/O 与落盘由
+  控制线程在锁外或锁内统一完成。debug 构建的 RT 上下文断言在显式调用
+  `rt_require_non_rt!` / `rt_assert_in_rt!` 的位置生效，不是对所有取锁的自动拦截。
 
 ## 5 · 配置模型与热重载（`src/config/`）
 
@@ -135,7 +135,7 @@ driver 内部按实时性划分为两条路径。
   降至 **0.1 ms**。这消除了初始化期实时欠载造成的杂音（提交 `c89c959`）。
 - **DSP 链零分配**：`buffer` / `interleave` / `ring` 在初始化期预分配，链逐帧复用它们。
   `Filter::process` 与 `Chain::process` 不做堆分配、不加锁、不做 I/O、不 panic；对象入口
-  每帧取 inner / child 互斥锁的边界见 §4。
+  每帧取 inner 互斥锁（`child_apo` 经 `OnceLock` 无锁读取）的边界见 §4。
 - **FIR 自适应**：`fc ≥ 200 Hz` 的段按（频段指纹, 采样率）在进程内缓存最小相位 FIR。
   抽头数 1024–8192：≤ 2048 走直接卷积，> 2048 走分块 FFT。
 - **热重载幂等**：内容未变时链按 `spec()` 指纹跳过，不重建 DSP 链。
@@ -181,7 +181,7 @@ App / CLI / Driver 共享同一份配置契约，三者的行为必须一致：
 测试规模与运行方式：
 
 ```bash
-cargo test              # 567 passed（1 ignored）；release：557 passed（1 ignored）
+cargo test              # 579 passed（1 ignored）；release：569 passed（1 ignored）
 cargo build --tests     # 构建测试目标（预期 0 告警）
 cargo clippy --all-targets -- -D warnings   # 预期退出码 0
 ```
@@ -194,8 +194,8 @@ RT 契约与诊断口径（`pipeline/realtime/contract.rs`、`object/apo/process
 
 - `RtSafe` 约束实时可达方法（`Filter::process` / `Chain::process` 可达），`RtCopy` 约束
   值语义类型；控制路径方法（`new` / `initialize` / `set_channel_indices` /
-  `fixed_channel_indices` / `reset`）可分配与重建状态。`apo_process_inner` 仍每帧取
-  child 与 inner 互斥锁，属已知边界（见 §4）。
+  `fixed_channel_indices` / `reset`）可分配与重建状态。`child_apo` 经 `OnceLock::get()` 无锁
+  读取；`apo_process_inner` 仍每帧取 inner 互斥锁，属已知边界（见 §4）。
 - debug 构建下 `apo_process` 创建 `RtGuard` 建立线程局部、深度计数的 RT 上下文；
   `apo_process_inner` 以 `rt_assert_in_rt!` 断言处于 RT 上下文，
   `object/apo/reload.rs::hot_reload_impl` 以 `rt_require_non_rt!` 断言不在 RT 上下文。
@@ -274,7 +274,7 @@ them.** This section lists the practices and where each can be checked.
 | Typed windows-rs bindings instead of hand-written COM plumbing | APO interfaces from windows-rs 0.62 `Win32::Media::Audio::Apo` (incl. `*_Impl` traits); `ClassFactory` uses `#[implement]` for vtables and reference counting | `object/factory.rs` |
 | `unsafe` confined to the FFI boundary, documented per site | 515 occurrences / 37 files (mostly `aggregate.rs`, `audiodg.rs`, `dll_exports.rs`, `factory.rs`, `process.rs`) with 412 `// SAFETY:` notes; the only hand-written vtable offsets are in the COM aggregate shell (the engine requires fixed multi-interface offsets there), with the layout rationale documented on site | `src/` (search `unsafe`), `object/apo/aggregate.rs` |
 | Real-time constraints encoded in the type system | `unsafe trait RtSafe` constrains RT-reachable methods (reached through `Filter::process` and `Chain::process`) to no allocation, no locking, no I/O and no panics; the `Filter` trait is bounded by it, and `Chain` plus every built-in filter implement it. `RtCopy` constrains value types; `RealtimeContext` is a zero-sized compile-time witness and the RT entry creates `RtGuard` to mark RT context; release builds use `panic = "abort"`; zero-allocation chain | `pipeline/realtime/`, `pipeline/chain.rs` |
-| Tests and warning-free builds as the regression baseline | **567** tests pass (1 ignored, hardware-dependent); release: 557 passed / 1 ignored; `cargo build` and `cargo build --tests` report zero warnings; `cargo clippy --all-targets -- -D warnings` exits 0 | `cargo test`, `cargo test --release`, `cargo build --tests`, `cargo clippy` |
+| Tests and warning-free builds as the regression baseline | **579** tests pass (1 ignored, hardware-dependent); release: 569 passed / 1 ignored; `cargo build` and `cargo build --tests` report zero warnings; `cargo clippy --all-targets -- -D warnings` exits 0 | `cargo test`, `cargo test --release`, `cargo build --tests`, `cargo clippy` |
 
 ## 2 · Differences from Equalizer APO
 
@@ -339,13 +339,13 @@ The type system expresses real-time safety. It does not depend on convention:
 - Zero-allocation chain: `buffer` / `interleave` / `ring` allocate during initialization.
   The chain reuses them every frame.
 - Release builds use `panic = "abort"`. No unwinding call can occur on the RT path.
-- **Known boundary**: `apo_process_inner` still takes the `child_apo` mutex and then the
-  `ApoObjectInner` mutex on every frame, and performs transition mixing, reload triggering and
-  call statistics under the lock. `RtSafe` covers the filter chain and `Chain::process`, not
-  those two object-glue locks. Heavy chain destruction, file I/O and flushing run on the
-  control thread outside or under the lock. Debug-build RT assertions fire at explicit
-  `rt_require_non_rt!` / `rt_assert_in_rt!` sites; they are not an automatic trap on every
-  lock.
+- **Known boundary**: `child_apo` is read lock-free via `OnceLock::get()`.
+  `apo_process_inner` still takes the `ApoObjectInner` mutex on every frame, and performs
+  transition mixing, reload triggering and call statistics under the lock. `RtSafe` covers the
+  filter chain and `Chain::process`, not this object-glue lock. Heavy chain destruction, file
+  I/O and flushing run on the control thread outside or under the lock. Debug-build RT
+  assertions fire at explicit `rt_require_non_rt!` / `rt_assert_in_rt!` sites; they are not an
+  automatic trap on every lock.
 
 ## 5 · Configuration model and hot reload (`src/config/`)
 
@@ -401,8 +401,8 @@ The support surface follows. Each row names the implementation location.
   `c89c959`).
 - **Zero-allocation DSP chain**: buffers / interleave / ring are pre-allocated at init, and the
   chain reuses them per frame. `Filter::process` and `Chain::process` perform no heap
-  allocation, locking, I/O or panics; the per-frame inner / child mutex boundary at the object
-  entry is described in §4.
+  allocation, locking, I/O or panics; the per-frame inner mutex boundary at the object
+  entry (`child_apo` is read lock-free via `OnceLock`) is described in §4.
 - **Adaptive FIR**: bands with `fc ≥ 200 Hz` generate min-phase FIRs cached in-process per
   (band fingerprint, sample rate). Taps number 1024–8192: direct convolution up to 2048,
   partitioned FFT above that.
@@ -457,7 +457,7 @@ App, CLI and Driver share one configuration contract and must stay consistent:
 Scale and invocation:
 
 ```bash
-cargo test              # 567 passed (1 ignored); release: 557 passed (1 ignored)
+cargo test              # 579 passed (1 ignored); release: 569 passed (1 ignored)
 cargo build --tests     # build test targets (expect zero warnings)
 cargo clippy --all-targets -- -D warnings   # expect exit 0
 ```
@@ -472,8 +472,8 @@ RT contract and diagnostics (`pipeline/realtime/contract.rs`, `object/apo/proces
 - `RtSafe` constrains RT-reachable methods (reached through `Filter::process` /
   `Chain::process`); `RtCopy` constrains value types. Control-path methods (`new` /
   `initialize` / `set_channel_indices` / `fixed_channel_indices` / `reset`) may allocate and
-  rebuild state. `apo_process_inner` still takes the child and inner mutexes every frame; this
-  is a known boundary (see §4).
+  rebuild state. `child_apo` is read lock-free via `OnceLock::get()`; `apo_process_inner`
+  still takes the inner mutex every frame, which is a known boundary (see §4).
 - In debug builds `apo_process` creates an `RtGuard` that establishes a thread-local,
   depth-counted RT context; `apo_process_inner` asserts RT context with `rt_assert_in_rt!`,
   and `object/apo/reload.rs::hot_reload_impl` asserts non-RT context with

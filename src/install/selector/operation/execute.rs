@@ -332,19 +332,18 @@ pub(super) fn open_fx_for_uninstall(
 /// 1. **定位 FxProperties**（不存在 = 无安装，直接返回）。
 /// 2. **删 VxAPO 的 CLSID**：遍历 5 槽位，仅当槽位值 == VxAPO PRE/POST CLSID
 ///    才删除该槽位值（别的 APO 的槽位保持不动，EAPO 重装占回时不受影响）。
-/// 3. **看槽位是否为空**：VxAPO 的槽位被删后（NoValue/NoKey）才写回备份；
-///    若该槽位已被其他 APO 接管（Guid 存在）→ **尊重接管者，不覆盖**。
-///    （备份在 install 覆盖前写入信息区：槽位名 PreMixSlot/PostMixSlot + 原值。）
-/// 4. **恢复完成后**，再删除 VxAPO 的信息区目录
-///    `HKLM\SOFTWARE\VxAPO\Child APOs\{deviceGuid}`（含所有备份与 child 记录）。
+/// 3. **恢复 Windows 设备默认效果（CAPX MSFX 模板）**（best-effort）。
+/// 4. **删除 VxAPO 的信息区目录** `HKLM\SOFTWARE\VxAPO\Child APOs\{deviceGuid}`
+///    （含所有备份与 child 记录）。
 /// 5. 清理 FxProperties 上的 VxAPO 配置值（childGuid/allowSilentBuffer/autoAdjust/
 ///    version 遗留项，best-effort）+ DisableEnhancements。
 ///
-/// # 为什么「槽位空才恢复」？
+/// # 备份与恢复边界
 ///
-/// 实测场景：VxAPO 把 EAPO 弄成子 APO 后，另一软件又覆盖了父 APO 槽位。
-/// 此时卸载：父槽位归接管软件（不删不覆盖），EAPO 作为旧子 APO 的恢复只发生在
-/// 「VxAPO 槽位被我们删空了」之后，保持任何现存 APO 的所有权。
+/// 本函数只移除 VxAPO CLSID 槽位并删除信息区；安装期写入信息区的槽位备份
+/// （PreMixSlot/PostMixSlot 与原值）随信息区目录一并删除。整轮安装失败的回滚由
+/// CLI 的 `verify/rollback.rs` 负责；把端点恢复为安装前快照基线由独立驱动 API
+/// `restore_snapshot_baseline` 负责。
 pub fn uninstall_endpoint(device_guid: &str) -> Result<()> {
     let endpoint_path = find_endpoint_path(device_guid)?;
     let fx_path = format!("{}\\{}", endpoint_path, FX_PROPERTIES_KEY);
