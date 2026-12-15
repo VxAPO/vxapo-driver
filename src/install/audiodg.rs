@@ -428,7 +428,7 @@ fn active_dependents(svc: SC_HANDLE) -> Result<Vec<String>> {
         return Ok(Vec::new());
     }
     // 用**类型化数组**承载结果：ENUM_SERVICE_STATUSW 是 repr(C) POD，Vec<T> 的分配
-    // 天然满足它的对齐要求（旧实现用 Vec<u8> 再转型，对齐只靠 malloc 的分配保证）。
+    // 天然满足它的对齐要求（Vec<u8> 需按对齐要求转型）。
     // 元素数按 (needed + 32) 向上取整，保留原有 32 字节余量。
     let elem_size = std::mem::size_of::<ENUM_SERVICE_STATUSW>();
     let elem_count = (needed as usize + 32).div_ceil(elem_size);

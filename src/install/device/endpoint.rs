@@ -78,8 +78,8 @@ pub fn query_endpoint(endpoint_key: &RegKey) -> Result<Option<EndpointInfo>> {
     // ── 设备 ID ───────────────────────────────────────────────────────────
 
     // MMDevices 端点键：业务数据（设备 ID/友好名/端点 GUID）在 Properties 子键
-    // （PKEY_* 值名），顶层仅 DeviceState。旧实现读顶层 "Device"/"FriendlyName"
-    // 失败即返回 None 会丢弃所有端点。改为读 Properties，字段缺失不丢端点。
+    // （PKEY_* 值名），顶层仅 DeviceState。读 Properties 且字段缺失不丢端点，
+    // 顶层 "Device"/"FriendlyName" 在 MMDevices 键下不存在。
     let properties = endpoint_key.open_sub_key("Properties").ok();
 
     // ── 设备 ID ───────────────────────────────────────────────────────────

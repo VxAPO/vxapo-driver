@@ -55,8 +55,7 @@ impl Drop for Transaction {
         for action in self.actions.iter().rev() {
             match action {
                 RollbackAction::DeleteKey { root, path } => {
-                    // （审查 #7）：delete_sub_key 是相对句柄语义，此处持完整
-                    // 路径必须走 delete_tree（幂等）；旧实现打开后传全路径 → 静默空操作。
+                    // delete_sub_key 是相对句柄语义；此处持完整路径，走 delete_tree（幂等）。
                     let _ = crate::sys::registry::delete_tree(*root, path);
                 }
                 RollbackAction::RestoreValue {
@@ -139,8 +138,8 @@ pub fn write_install_config(
     // ── Step 1: 写入子 APO 配置（独立安装信息区， 路径隔离）──────────
     // `HKLM\SOFTWARE\VxAPO\Child APOs\{deviceGuid}\{PreMixChild|PostMixChild}`。
     // 与运行期 `object/child.rs` / `install/device/slots::read_child_apo_guid`
-    // 读取路径一致（旧实现写 `FxProperties\childGuid` + 建 `ChildApoKeys`
-    // 子键，运行期无人读，且 FxProperties ACL 不给管理员 CreateSubKey）。
+    // 读取路径一致。`FxProperties\childGuid` 与 `ChildApoKeys` 子键运行期无人读，
+    // 且 FxProperties ACL 不给管理员 CreateSubKey。
     // capture 不装 PostMix → childPostMix 无意义，强制 None。
 
     let child_postmix = if is_capture { None } else { original_postmix };

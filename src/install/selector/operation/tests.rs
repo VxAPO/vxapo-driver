@@ -116,7 +116,7 @@ fn transaction_rollback_deletes_recorded_key() {
     use windows::Win32::System::Registry::HKEY_CURRENT_USER;
 
     // 回归（审查 #7/#8）：未 commit 的事务 Drop 必须真实删除记录的键。
-    // 旧实现“打开后传完整路径给 delete_sub_key”是静默空操作，安装中途失败
+    // 打开后传完整路径给 delete_sub_key 是静默空操作；安装中途失败
     // 时 FxProperties/信息区永久残留。用 HKCU 测试键验证（普通权限即可）。
     const TEST_ROOT: &str = r"SOFTWARE\VxAPO_Test_Tx_Rollback";
     let _ = crate::sys::registry::delete_tree(HKEY_CURRENT_USER, TEST_ROOT);

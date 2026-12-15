@@ -104,10 +104,10 @@ impl EndpointIdentity {
 /// `#` → `\`，转大写，去首尾 `\`。
 ///
 /// 前缀可**叠加**（实证 `{2}.\\?\usb#vid_...#6&...#{...}` 形态：设备接口路径
-/// 转实例 ID 时同时带 `{2}.` 与 `\\?\`），故循环剥离直到稳定；旧实现只处理
-/// 开头单个 `\\?\`，会残留 `?\USB\...`（本模块单测覆盖）。
+/// 转实例 ID 时同时带 `{2}.` 与 `\\?\`），故循环剥离直到稳定；单层剥离会
+/// 残留 `?\USB\...`（本模块单测覆盖）。
 ///
-/// 与旧 `stale.rs::normalize_device_id` 语义一致（该实现已上移到此处共用）。
+/// 与 `stale.rs::normalize_device_id` 语义一致（共用本实现）。
 pub fn normalize_device_id(value: &str) -> String {
     let mut s = value.trim().replace('#', "\\").to_ascii_uppercase();
     loop {
