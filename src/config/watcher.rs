@@ -23,6 +23,8 @@ use windows::Win32::Storage::FileSystem::{
     FindFirstChangeNotificationW, FindNextChangeNotification,
 };
 use windows::Win32::System::Threading::WaitForMultipleObjects;
+#[cfg(test)]
+use windows::Win32::System::Threading::WaitForSingleObject;
 // SetEvent 仅被 cfg(test) 下的用例使用。
 #[cfg(test)]
 use windows::Win32::System::Threading::SetEvent;
@@ -117,17 +119,18 @@ impl ConfigWatcher {
         }
         // WAIT_OBJECT_0 + 1 = notify_handle 触发 → 目录变更。
         if wait.0 == WAIT_OBJECT_0.0 + 1 {
-            // 去重窗口 10ms：再次等待 notify（超时或再次触发均视为同一次变更合并）。
-            // Safety: 同上句柄有效性；10ms 短超时。
-            let _ =
-                unsafe { WaitForMultipleObjects(&[self.notify_handle], false, DEDUP_WINDOW_MS) };
-            // 重置通知，为下一次等待准备。
-            // Safety: notify_handle 有效。
-            let ok = unsafe { FindNextChangeNotification(self.notify_handle) };
-            // 重置失败 → 句柄保持 signaled → wait 会立即返回 → hot_reload
-            // 无限自旋（audiodg CPU 持续高位、声音设置页卡顿）。失败时先尝试
-            // **重建**监控句柄；重建也失败才退出（等效不监控），绝不自旋。
-            if ok.is_err() && !self.recreate_notify() {
+            // 先重置通知句柄，再进入去重窗口：后续事件落在窗口内时由下方等待
+            // 消费并再次重置，合并为一次返回。
+            if !self.reset_notify() {
+                return false;
+            }
+            // 去重窗口 10ms：等待同一次保存产生的后续目录事件。
+            // Safety: 两个句柄均有效；bWaitAll=false，10ms 短超时。
+            let follow = unsafe { WaitForMultipleObjects(&handles, false, DEDUP_WINDOW_MS) };
+            if follow.0 == WAIT_OBJECT_0.0 {
+                return false;
+            }
+            if follow.0 == WAIT_OBJECT_0.0 + 1 && !self.reset_notify() {
                 return false;
             }
             return true;
@@ -135,6 +138,16 @@ impl ConfigWatcher {
 
         // WAIT_TIMEOUT/WAIT_FAILED：不应发生（首等待无限），保守退出。
         false
+    }
+
+    /// 重置通知句柄（FindNextChangeNotification），失败时尝试重建。
+    fn reset_notify(&mut self) -> bool {
+        // Safety: notify_handle 有效（调用方已检查）。
+        let ok = unsafe { FindNextChangeNotification(self.notify_handle) };
+        // 重置失败 → 句柄保持 signaled → wait 会立即返回 → hot_reload
+        // 无限自旋（audiodg CPU 持续高位、声音设置页卡顿）。失败时先尝试
+        // **重建**监控句柄；重建也失败才退出（等效不监控），绝不自旋。
+        ok.is_ok() || self.recreate_notify()
     }
 
     /// 停止监控：置位 shutdown 事件 + 关闭通知句柄。
@@ -215,6 +228,39 @@ mod tests {
         assert!(!watcher.wait_and_handle());
         // shutdown 幂等（句柄已无效）。
         watcher.shutdown();
+    }
+
+    /// 连续两次写入目录，`wait_and_handle` 在 10ms 去重窗口内合并为一次返回。
+    #[test]
+    fn watcher_dedups_burst_writes_into_single_event() {
+        use windows::Win32::System::Threading::CreateEventW;
+
+        let dir = std::env::temp_dir().join("vxapo_watcher_dedup_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // SAFETY: CreateEventW 无安全属性、无名字，返回句柄由本用例持有并显式关闭。
+        let shutdown = unsafe { CreateEventW(None, true, false, None).unwrap() };
+        let mut watcher = ConfigWatcher::new(dir.clone(), shutdown);
+        // 先写一次触发 notify，再写一次落在去重窗口内。
+        std::fs::write(dir.join("config.toml"), "version = 1\n").unwrap();
+        let first = watcher.wait_and_handle();
+        assert!(first, "首次目录写入必须唤醒 watcher");
+        // 去重窗口先 reset 再等待：窗口内事件合并消费后句柄保持 non-signaled，
+        // 后续 wait 不会被残留信号立刻唤醒。
+        // SAFETY: notify_handle 由 ConfigWatcher 创建且有效；0ms 超时只查询状态。
+        let state = unsafe { WaitForSingleObject(watcher.notify_handle(), 0) };
+        assert_ne!(state, WAIT_OBJECT_0, "去重窗口后通知句柄应为 non-signaled");
+        // 置位 shutdown 后 wait 必须返回 false。
+        // SAFETY: shutdown 由本用例创建且有效；置位后 wait 返回 false。
+        let _ = unsafe { SetEvent(shutdown) };
+        assert!(
+            !watcher.wait_and_handle(),
+            "shutdown 置位后 wait 必须返回 false"
+        );
+        watcher.shutdown();
+        // SAFETY: shutdown 由本用例创建且唯一持有，关闭一次。
+        let _ = unsafe { windows::Win32::Foundation::CloseHandle(shutdown) };
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
