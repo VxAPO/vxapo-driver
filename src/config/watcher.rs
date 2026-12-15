@@ -17,7 +17,7 @@
 
 use std::path::PathBuf;
 
-use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::Storage::FileSystem::{
     FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FindCloseChangeNotification,
     FindFirstChangeNotificationW, FindNextChangeNotification,
@@ -34,6 +34,8 @@ use windows::Win32::System::Threading::SetEvent;
 pub enum WatchEvent {
     /// 目录变更（去重窗口已过，通知句柄已重置）。
     DirectoryChanged,
+    /// 限时等待到期且无事件（用于待重载状态的幂等重试节拍）。
+    Timeout,
     /// shutdown 事件置位或句柄失效，调用方应退出循环。
     Shutdown,
 }
@@ -119,18 +121,41 @@ impl ConfigWatcher {
         self.wait_event() == WatchEvent::DirectoryChanged
     }
 
-    /// 等待重载请求事件或 shutdown，最多 `timeout_ms` 毫秒。
+    /// 限时等待目录变更、重载请求或 shutdown，最多 `timeout_ms` 毫秒。
     ///
-    /// 返回 `Shutdown` 表示 shutdown 置位或句柄失效；`DirectoryChanged` 表示
-    /// 重载事件已置位或超时（调用方按待处理状态决定是否重试）。
-    pub fn wait_event_with_timeout(&mut self, timeout_ms: u32) -> WatchEvent {
-        let handles = [self.shutdown_event, self.reload_event];
-        // Safety: shutdown_event 与 reload_event 由调用方保证有效；bWaitAll=false。
+    /// 返回 `Shutdown`：shutdown 置位或句柄无效；`DirectoryChanged`：目录变更或
+    /// 重载请求事件置位；`Timeout`：时限内无事件（调用方据此做待重载的节拍重试）。
+    pub fn wait_event_timeout(&mut self, timeout_ms: u32) -> WatchEvent {
+        if self.notify_handle.is_invalid() {
+            return WatchEvent::Shutdown;
+        }
+        let handles = [self.shutdown_event, self.notify_handle, self.reload_event];
+        // Safety: shutdown_event 与 reload_event 由调用方保证有效，notify 已检；bWaitAll=false。
         let wait = unsafe { WaitForMultipleObjects(&handles, false, timeout_ms) };
         if wait.0 == WAIT_OBJECT_0.0 {
             return WatchEvent::Shutdown;
         }
-        WatchEvent::DirectoryChanged
+        if wait.0 == WAIT_OBJECT_0.0 + 1 {
+            if !self.reset_notify() {
+                return WatchEvent::Shutdown;
+            }
+            // Safety: 三个句柄均有效；bWaitAll=false，10ms 短超时。
+            let follow = unsafe { WaitForMultipleObjects(&handles, false, DEDUP_WINDOW_MS) };
+            if follow.0 == WAIT_OBJECT_0.0 {
+                return WatchEvent::Shutdown;
+            }
+            if follow.0 == WAIT_OBJECT_0.0 + 1 && !self.reset_notify() {
+                return WatchEvent::Shutdown;
+            }
+            return WatchEvent::DirectoryChanged;
+        }
+        if wait.0 == WAIT_OBJECT_0.0 + 2 {
+            return WatchEvent::DirectoryChanged;
+        }
+        if wait.0 == WAIT_TIMEOUT.0 {
+            return WatchEvent::Timeout;
+        }
+        WatchEvent::Shutdown
     }
 
     /// 等待下一个事件：目录变更、重载请求或 shutdown。
@@ -320,6 +345,37 @@ mod tests {
         // 不阻塞（句柄参数含 null 时 Win32 立即返回失败）。
         let _ = watcher.wait_and_handle();
         watcher.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 限时等待：无事件时超时返回 `Timeout`；reload 事件置位返回 `DirectoryChanged`。
+    #[test]
+    fn wait_event_timeout_reports_timeout_and_reload() {
+        use windows::Win32::System::Threading::CreateEventW;
+
+        let dir =
+            std::env::temp_dir().join(format!("vxapo_watcher_timeout_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // SAFETY: CreateEventW 无安全属性、无名字，返回句柄由本用例持有并显式关闭。
+        let shutdown = unsafe { CreateEventW(None, true, false, None).unwrap() };
+        // SAFETY: CreateEventW 无安全属性、无名字，返回句柄由本用例持有并显式关闭。
+        let reload = unsafe { CreateEventW(None, false, false, None).unwrap() };
+        let mut watcher = ConfigWatcher::new(dir.clone(), shutdown, reload);
+
+        assert_eq!(watcher.wait_event_timeout(30), WatchEvent::Timeout);
+        // SAFETY: reload 由本用例创建且有效；置位后 wait 立即返回事件。
+        let _ = unsafe { SetEvent(reload) };
+        assert_eq!(
+            watcher.wait_event_timeout(200),
+            WatchEvent::DirectoryChanged
+        );
+
+        watcher.shutdown();
+        // SAFETY: shutdown 由本用例创建且唯一持有，关闭一次。
+        let _ = unsafe { windows::Win32::Foundation::CloseHandle(shutdown) };
+        // SAFETY: reload 由本用例创建且唯一持有，关闭一次。
+        let _ = unsafe { windows::Win32::Foundation::CloseHandle(reload) };
         let _ = std::fs::remove_dir_all(dir);
     }
 }
