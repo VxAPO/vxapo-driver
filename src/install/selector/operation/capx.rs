@@ -32,15 +32,16 @@ pub(super) fn take_over_sysfx(
         config.install_postmix,
     )?;
 
-    // 端点 FxProperties 上的微软 MFX：默认模式（SfxEfx）下必须删掉。
+    // 端点 FxProperties 上的微软 MFX 槽位：默认模式（SfxEfx）下删除。
+    // 只匹配微软 CAPX ModeEffect CLSID；槽位已是第三方 APO 时保留接管者。
     if config.install_mode != InstallMode::SfxMfx {
         let fx_path = format!("{}\\{}", endpoint_path, FX_PROPERTIES_KEY);
-        if let Ok(RegValue::Sz(mode)) = fx_key.read_value(sysfx::PKEY_FX_MODE_EFFECT_CLSID)
-            && (sysfx::is_ms_mode_clsid(&mode) || sysfx::is_vxapo_clsid(&mode))
+        if let Ok(RegValue::Sz(mode)) = fx_key.read_value(sysfx::FX_SLOT_MFX_VALUE_NAME)
+            && sysfx::is_ms_mode_clsid(&mode)
         {
             changes.push(sysfx::SysFxChange {
                 key_path: fx_path,
-                value_name: sysfx::PKEY_FX_MODE_EFFECT_CLSID.to_string(),
+                value_name: sysfx::FX_SLOT_MFX_VALUE_NAME.to_string(),
                 original: Some(mode),
                 target: None,
             });
@@ -89,13 +90,29 @@ pub(super) fn restore_sysfx(device_guid: &str, endpoint_path: &str) -> Result<()
         Err(_) => Vec::new(),
     };
 
+    let fx_path = format!("{}\\{}", endpoint_path, FX_PROPERTIES_KEY);
     let changes = if !backups.is_empty() {
-        sysfx::plan_msfx_restore(&backups)?
+        let mut planned = sysfx::plan_msfx_restore(&backups)?;
+        // 端点 FxProperties 槽位不在模板键里，备份中属于槽位的条目改为在端点键上执行。
+        for change in &mut planned {
+            if change.key_path.is_empty() {
+                change.key_path = fx_path.clone();
+            }
+        }
+        planned
     } else {
         let endpoint_key = RegKey::open(HKEY_LOCAL_MACHINE, endpoint_path)?;
         let (device_id, node_type) = sysfx::endpoint_identity(&endpoint_key);
         let paths = sysfx::find_msfx_entries(device_id.as_deref(), node_type.as_deref())?;
-        sysfx::plan_msfx_restore_defaults(&paths)?
+        let mut planned = sysfx::plan_msfx_restore_defaults(&paths)?;
+        // 无备份时同样清理端点 FxProperties 上仍是 VxAPO 的 SFX/MFX 槽位。
+        if let Ok(fx_key) = RegKey::open(HKEY_LOCAL_MACHINE, &fx_path) {
+            for mut change in sysfx::plan_fx_slot_restore(&fx_key) {
+                change.key_path = fx_path.clone();
+                planned.push(change);
+            }
+        }
+        planned
     };
 
     // 逐条尽力写回：模板键可能在读取备份与写回之间被系统删除，单条失败

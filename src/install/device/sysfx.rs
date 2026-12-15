@@ -21,10 +21,6 @@ use crate::object::vx_reg_props::{CLSID_VXAPO_POST_MIX, CLSID_VXAPO_PRE_MIX};
 use crate::sys::com::prelude::guid_to_string;
 use crate::sys::registry::RegKey;
 use crate::utils::vx_error::Result;
-use once_cell::sync::Lazy;
-use std::collections::HashMap;
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
 use windows::Win32::System::Registry::HKEY_LOCAL_MACHINE;
 
 // ── DeviceClasses 路径与 KS 分类 GUID ──────────────────────────────────────
@@ -35,14 +31,25 @@ const KS_RENDER_CLASS: &str = "{65E8773E-8F56-11D0-A3B9-00A0C9223196}";
 /// KSCATEGORY_AUDIO（6994AD04-...）。
 const KS_AUDIO_CLASS: &str = "{6994AD04-93EF-11D0-A3CC-00A0C9223196}";
 
-// ── FxProperties / CAPX 模板值名（audioenginebaseapo.h 实证）────────────────
+// ── CAPX 模板（MSFX\N）值名（audioenginebaseapo.h 实证）────────────────────
 
 /// `PKEY_FX_Association`（`,0`）：节点类型 GUID，用于把端点映射到 `MSFX\N`。
 const PKEY_FX_ASSOCIATION: &str = "{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},0";
-/// `PKEY_FX_StreamEffectClsid`（`,5`）：SFX / StreamEffect APO。
+/// 模板键的 `PKEY_FX_StreamEffectClsid`（`,5`）：StreamEffect APO。
 pub const PKEY_FX_STREAM_EFFECT_CLSID: &str = "{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},5";
-/// `PKEY_FX_ModeEffectClsid`（`,6`）：MFX / ModeEffect APO。
+/// 模板键的 `PKEY_FX_ModeEffectClsid`（`,6`）：ModeEffect APO。
 pub const PKEY_FX_MODE_EFFECT_CLSID: &str = "{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},6";
+
+// ── 端点 FxProperties 槽位值名（与模板值名字符串相同，语义是端点槽位）────────
+//
+// FxProperties 的 SFX（`,5`）与 MFX（`,6`）槽位与 MSFX 模板的 StreamEffect/ModeEffect
+// 同名但属于不同键。模板变更只写 `MSFX\N` 键；端点槽位由安装/卸载流程按 ApoSlot 管理，
+// CAPX 接管只在端点 MFX 槽位值为微软 CAPX MFX 时清理它。
+
+/// 端点 FxProperties 的 SFX 槽位值名（`,5`）。
+pub const FX_SLOT_SFX_VALUE_NAME: &str = "{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},5";
+/// 端点 FxProperties 的 MFX 槽位值名（`,6`）。
+pub const FX_SLOT_MFX_VALUE_NAME: &str = "{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},6";
 /// 微软 WMALFXGFX APO 的设置上下文子键。
 const WMALFX_CONTEXT: &str = "{B13412EE-07AF-4C57-B08B-E327F8DB085B}";
 
@@ -78,14 +85,15 @@ pub struct SysFxChange {
     pub target: Option<String>,
 }
 
-/// 单个 `MSFX\N` 键的原始值备份（供卸载恢复）。
+/// 单个注册表值的原始值备份（供卸载恢复）。
+///
+/// 覆盖两类键：`MSFX\N` 模板键（`PKEY_FX_StreamEffectClsid` / `PKEY_FX_ModeEffectClsid`）
+/// 与端点 `FxProperties` 上的 MFX 槽位值。`original` 为 None 表示该值当时不存在。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SysFxBackup {
     pub key_path: String,
-    /// `PKEY_FX_StreamEffectClsid` 原始值；None 表示该值当时不存在。
-    pub stream: Option<String>,
-    /// `PKEY_FX_ModeEffectClsid` 原始值；None 表示该值当时不存在。
-    pub mode: Option<String>,
+    pub value_name: String,
+    pub original: Option<String>,
 }
 
 // ── 公开 API ───────────────────────────────────────────────────────────────
@@ -212,114 +220,106 @@ pub fn plan_msfx_takeover(
     let mut changes = Vec::new();
     for path in paths {
         let key = RegKey::open(HKEY_LOCAL_MACHINE, path)?;
-        let stream = key.read_sz(PKEY_FX_STREAM_EFFECT_CLSID);
-        let mode_effect = key.read_sz(PKEY_FX_MODE_EFFECT_CLSID);
-        let has_context = key.key_exists_child(WMALFX_CONTEXT).unwrap_or(false);
+        changes.extend(plan_takeover_for_key(
+            &key,
+            path,
+            mode,
+            install_premix,
+            install_postmix,
+        )?);
+    }
+    Ok(changes)
+}
 
-        let stream_is_ms = stream.as_deref().is_some_and(is_ms_stream_clsid);
-        let stream_is_vxapo = stream.as_deref().is_some_and(is_vxapo_clsid);
-        if !(stream_is_ms || stream_is_vxapo || has_context) {
-            continue;
-        }
+/// 单个 `MSFX\N` 模板键的接管计划（读值来自传入的键，便于用 HKCU 键单测）。
+///
+/// 只生成针对模板值 `PKEY_FX_STREAM_EFFECT_CLSID` / `PKEY_FX_MODE_EFFECT_CLSID`
+/// 的变更；端点 `FxProperties` 槽位值由安装流程按 [`ApoSlot`] 管理。
+pub(super) fn plan_takeover_for_key(
+    key: &RegKey,
+    path: &str,
+    mode: InstallMode,
+    install_premix: bool,
+    install_postmix: bool,
+) -> Result<Vec<SysFxChange>> {
+    let mut changes = Vec::new();
+    let stream = key.read_sz(PKEY_FX_STREAM_EFFECT_CLSID);
+    let mode_effect = key.read_sz(PKEY_FX_MODE_EFFECT_CLSID);
+    let has_context = key.key_exists_child(WMALFX_CONTEXT)?;
 
-        // StreamEffect 槽位：仅当存在微软/旧 VxAPO 值时才替换。
-        if install_premix && (stream_is_ms || stream_is_vxapo) && !stream_is_vxapo {
+    let stream_is_ms = stream.as_deref().is_some_and(is_ms_stream_clsid);
+    let stream_is_vxapo = stream.as_deref().is_some_and(is_vxapo_clsid);
+    if !(stream_is_ms || stream_is_vxapo || has_context) {
+        return Ok(changes);
+    }
+
+    // StreamEffect：仅当存在微软/旧 VxAPO 值时才替换。
+    if install_premix && (stream_is_ms || stream_is_vxapo) && !stream_is_vxapo {
+        changes.push(SysFxChange {
+            key_path: path.to_string(),
+            value_name: PKEY_FX_STREAM_EFFECT_CLSID.to_string(),
+            original: stream,
+            target: Some(guid_to_string(&CLSID_VXAPO_PRE_MIX)),
+        });
+    }
+
+    // ModeEffect：SfxMfx 用 VxAPO PostMix，其余模式删除微软 MFX。
+    let mode_is_ms = mode_effect.as_deref().is_some_and(is_ms_mode_clsid);
+    let mode_is_vxapo = mode_effect.as_deref().is_some_and(is_vxapo_clsid);
+    if mode == InstallMode::SfxMfx && install_postmix {
+        if mode_is_ms && !mode_is_vxapo {
             changes.push(SysFxChange {
-                key_path: path.clone(),
-                value_name: PKEY_FX_STREAM_EFFECT_CLSID.to_string(),
-                original: stream,
-                target: Some(guid_to_string(&CLSID_VXAPO_PRE_MIX)),
-            });
-        }
-
-        // ModeEffect 槽位：SfxMfx 用 VxAPO PostMix，其余模式删除微软 MFX。
-        let mode_is_ms = mode_effect.as_deref().is_some_and(is_ms_mode_clsid);
-        let mode_is_vxapo = mode_effect.as_deref().is_some_and(is_vxapo_clsid);
-        if mode == InstallMode::SfxMfx && install_postmix {
-            if mode_is_ms && !mode_is_vxapo {
-                changes.push(SysFxChange {
-                    key_path: path.clone(),
-                    value_name: PKEY_FX_MODE_EFFECT_CLSID.to_string(),
-                    original: mode_effect,
-                    target: Some(guid_to_string(&CLSID_VXAPO_POST_MIX)),
-                });
-            }
-        } else if mode_is_ms || mode_is_vxapo {
-            changes.push(SysFxChange {
-                key_path: path.clone(),
+                key_path: path.to_string(),
                 value_name: PKEY_FX_MODE_EFFECT_CLSID.to_string(),
                 original: mode_effect,
-                target: None,
+                target: Some(guid_to_string(&CLSID_VXAPO_POST_MIX)),
             });
         }
+    } else if mode_is_ms || mode_is_vxapo {
+        changes.push(SysFxChange {
+            key_path: path.to_string(),
+            value_name: PKEY_FX_MODE_EFFECT_CLSID.to_string(),
+            original: mode_effect,
+            target: None,
+        });
     }
     Ok(changes)
 }
 
 /// 根据安装时保存的备份生成恢复微软默认效果的变更。
 ///
-/// 备份里的模板键可能已随端点重新枚举消失（拔插、端口迁移后 GUID 变化）。
-/// 那种情况下没有任何值需要恢复，跳过该条备份。
+/// 每条备份按 `key_path + value_name` 定位一个值：备份里的键可能已随端点重新枚举
+/// 消失（拔插、端口迁移后 GUID 变化），那种情况下跳过该条备份。
+///
+/// 端点 `FxProperties` 槽位值（`{d04e05a6-...},5/6`）只回滚安装流程写入的 VxAPO
+/// CLSID：当前值仍是 VxAPO 时写回原值；被第三方接管时保留接管者。
+/// 模板键的 StreamEffect/ModeEffect 沿用微软 CAPX 判定。
 pub fn plan_msfx_restore(backups: &[SysFxBackup]) -> Result<Vec<SysFxChange>> {
     let mut changes = Vec::new();
     for backup in backups {
         let Ok(key) = RegKey::open(HKEY_LOCAL_MACHINE, &backup.key_path) else {
             continue;
         };
-        let current_stream = key.read_sz(PKEY_FX_STREAM_EFFECT_CLSID);
-        let current_mode = key.read_sz(PKEY_FX_MODE_EFFECT_CLSID);
-
-        // StreamEffect：只有当前仍是 VxAPO 时才恢复/删除，绝不覆盖第三方 APO。
-        match &backup.stream {
-            Some(original) => {
-                let needs_restore = current_stream.is_none()
-                    || current_stream.as_deref().is_some_and(is_vxapo_clsid);
-                if needs_restore {
-                    changes.push(SysFxChange {
-                        key_path: backup.key_path.clone(),
-                        value_name: PKEY_FX_STREAM_EFFECT_CLSID.to_string(),
-                        original: current_stream,
-                        target: Some(original.clone()),
-                    });
-                }
-            }
-            None => {
-                if current_stream.as_deref().is_some_and(is_vxapo_clsid) {
-                    changes.push(SysFxChange {
-                        key_path: backup.key_path.clone(),
-                        value_name: PKEY_FX_STREAM_EFFECT_CLSID.to_string(),
-                        original: current_stream,
-                        target: None,
-                    });
-                }
-            }
+        let current = key.read_sz(&backup.value_name);
+        // 原值存在时：当前为空（被安装删除）或仍是 VxAPO 才写回；原值不存在时：
+        // 仅当前仍是 VxAPO 才删除。两种情况下第三方接管者都保留。
+        let needs_restore = match &backup.original {
+            Some(_) => current.is_none() || current.as_deref().is_some_and(is_vxapo_clsid),
+            None => current.as_deref().is_some_and(is_vxapo_clsid),
+        };
+        if !needs_restore {
+            continue;
         }
-
-        // ModeEffect：当前是 VxAPO 或已被我们删除（None）时恢复原始值。
-        match &backup.mode {
-            Some(original) => {
-                let needs_restore =
-                    current_mode.as_deref().is_some_and(is_vxapo_clsid) || current_mode.is_none();
-                if needs_restore {
-                    changes.push(SysFxChange {
-                        key_path: backup.key_path.clone(),
-                        value_name: PKEY_FX_MODE_EFFECT_CLSID.to_string(),
-                        original: current_mode,
-                        target: Some(original.clone()),
-                    });
-                }
-            }
-            None => {
-                if current_mode.as_deref().is_some_and(is_vxapo_clsid) {
-                    changes.push(SysFxChange {
-                        key_path: backup.key_path.clone(),
-                        value_name: PKEY_FX_MODE_EFFECT_CLSID.to_string(),
-                        original: current_mode,
-                        target: None,
-                    });
-                }
-            }
+        let target = backup.original.clone();
+        if target == current {
+            continue;
         }
+        changes.push(SysFxChange {
+            key_path: backup.key_path.clone(),
+            value_name: backup.value_name.clone(),
+            original: current,
+            target,
+        });
     }
     Ok(changes)
 }
@@ -361,32 +361,43 @@ pub fn plan_msfx_restore_defaults(paths: &[String]) -> Result<Vec<SysFxChange>> 
     Ok(changes)
 }
 
-/// 把变更列表压缩成按 `MSFX\N` 键分组的原始值备份。
-pub fn changes_to_backups(changes: &[SysFxChange]) -> Vec<SysFxBackup> {
-    let mut backups: Vec<SysFxBackup> = Vec::new();
-    for change in changes {
-        let entry = backups.iter_mut().find(|b| b.key_path == change.key_path);
-        let entry = match entry {
-            Some(e) => e,
-            None => {
-                backups.push(SysFxBackup {
-                    key_path: change.key_path.clone(),
-                    stream: None,
-                    mode: None,
-                });
-                backups.last_mut().expect("just pushed")
-            }
-        };
-        if change.value_name == PKEY_FX_STREAM_EFFECT_CLSID {
-            entry.stream = change.original.clone();
-        } else if change.value_name == PKEY_FX_MODE_EFFECT_CLSID {
-            entry.mode = change.original.clone();
+/// 卸载时把仍是 VxAPO 的端点 `FxProperties` 槽位恢复为无 APO（删除该值）。
+///
+/// 只处理 `,5`（SFX）与 `,6`（MFX）两个槽位：安装流程会写它们（SFX 为 VxAPO PreMix，
+/// SfxMfx 模式的 MFX 为 VxAPO PostMix），卸载后残留会让 Windows 继续加载已删除的 APO。
+/// 槽位已被第三方 APO 接管时保留接管者。
+pub fn plan_fx_slot_restore(fx_key: &RegKey) -> Vec<SysFxChange> {
+    let mut changes = Vec::new();
+    for value_name in [FX_SLOT_SFX_VALUE_NAME, FX_SLOT_MFX_VALUE_NAME] {
+        let current = fx_key.read_sz(value_name);
+        if current.as_deref().is_some_and(is_vxapo_clsid) {
+            changes.push(SysFxChange {
+                key_path: String::new(),
+                value_name: value_name.to_string(),
+                original: current,
+                target: None,
+            });
         }
     }
-    backups
+    changes
 }
 
-/// 编码备份为 REG_MULTI_SZ 行（`key_path|stream|mode`，None 用 `-`）。
+/// 把变更列表转成逐值原始值备份（`key_path + value_name`，每个被改动的值一条）。
+///
+/// 模板键与端点 `FxProperties` 槽位都按同一格式记录：`key_path` 是完整注册表路径，
+/// `value_name` 是该键下的值名，`original` 为改动前原值（None 表示当时不存在）。
+pub fn changes_to_backups(changes: &[SysFxChange]) -> Vec<SysFxBackup> {
+    changes
+        .iter()
+        .map(|change| SysFxBackup {
+            key_path: change.key_path.clone(),
+            value_name: change.value_name.clone(),
+            original: change.original.clone(),
+        })
+        .collect()
+}
+
+/// 编码备份为 REG_MULTI_SZ 行（`key_path|value_name|original`，None 用 `-`）。
 pub fn encode_backups(backups: &[SysFxBackup]) -> Vec<String> {
     backups
         .iter()
@@ -394,8 +405,8 @@ pub fn encode_backups(backups: &[SysFxBackup]) -> Vec<String> {
             format!(
                 "{}|{}|{}",
                 b.key_path,
-                b.stream.as_deref().unwrap_or("-"),
-                b.mode.as_deref().unwrap_or("-")
+                b.value_name,
+                b.original.as_deref().unwrap_or("-")
             )
         })
         .collect()
@@ -408,12 +419,12 @@ pub fn decode_backups(values: &[String]) -> Vec<SysFxBackup> {
         .filter_map(|line| {
             let mut parts = line.splitn(3, '|');
             let key_path = parts.next()?;
-            let stream = parts.next()?;
-            let mode = parts.next()?;
+            let value_name = parts.next()?;
+            let original = parts.next()?;
             Some(SysFxBackup {
                 key_path: key_path.to_string(),
-                stream: (stream != "-").then(|| stream.to_string()),
-                mode: (mode != "-").then(|| mode.to_string()),
+                value_name: value_name.to_string(),
+                original: (original != "-").then(|| original.to_string()),
             })
         })
         .collect()
@@ -483,6 +494,8 @@ pub enum HealAction {
     Noop,
     /// 将微软 StreamEffect 指向 VxAPO PreMix，并清除微软 ModeEffect。
     ReplaceStreamDeleteMode,
+    /// 只将微软 StreamEffect 指向 VxAPO PreMix（ModeEffect 是第三方 APO，保留）。
+    ReplaceStreamOnly,
     /// 只删除微软 ModeEffect（StreamEffect 已是 VxAPO 或第三方）。
     DeleteModeOnly,
 }
@@ -490,7 +503,8 @@ pub enum HealAction {
 /// 判断单个 `MSFX\N` 条目是否需要运行期接管。
 ///
 /// 铁律：**只动微软 CAPX**。stream 是微软 CAPX 时指向 VxAPO PreMix；
-/// mode 是微软 CAPX → 删除；含 WMALFX 上下文但值缺失也视为微软条目。
+/// mode 是微软 CAPX 或不存在 → 删除；mode 是第三方 APO → 保留，仅替换 stream。
+/// 含 WMALFX 上下文但值缺失也视为微软条目。
 /// 第三方 APO 一律不动。
 pub fn msfx_heal_action(stream: Option<&str>, mode: Option<&str>, has_context: bool) -> HealAction {
     let stream_is_ms = stream.is_some_and(is_ms_stream_clsid);
@@ -498,7 +512,11 @@ pub fn msfx_heal_action(stream: Option<&str>, mode: Option<&str>, has_context: b
     let stream_is_vx = stream.is_some_and(is_vxapo_clsid);
 
     if stream_is_ms {
-        return HealAction::ReplaceStreamDeleteMode;
+        return if mode_is_ms || mode.is_none() {
+            HealAction::ReplaceStreamDeleteMode
+        } else {
+            HealAction::ReplaceStreamOnly
+        };
     }
     if mode_is_ms || (has_context && stream_is_vx) {
         return HealAction::DeleteModeOnly;
@@ -538,23 +556,6 @@ pub fn ensure_takeover_for_endpoint(endpoint_path: &str) -> Result<()> {
         let _ = fx_write.delete_value("{1da5d803-d492-4edd-8c23-e0c0ffee7f0e},5");
     }
 
-    // 1c. MSFX 模板扫描缓存：`find_msfx_entries` 要遍历 DeviceClasses
-    //     两个 KS 类下全部实例，成本不低；而设置页/多流启动可能高频实例化本 APO
-    //     （每次 Initialize 都会走到这里）。自愈是“设备重新枚举后兜底”，30 秒
-    //     粒度完全足够：命中缓存直接跳过扫描，避免拖慢音频服务/设置页。
-    {
-        static LAST_SCAN: Lazy<Mutex<HashMap<String, Instant>>> =
-            Lazy::new(|| Mutex::new(HashMap::new()));
-        let mut cache = LAST_SCAN.lock().unwrap_or_else(|e| e.into_inner());
-        if cache
-            .get(endpoint_path)
-            .is_some_and(|last| last.elapsed() < Duration::from_secs(30))
-        {
-            return Ok(());
-        }
-        cache.insert(endpoint_path.to_owned(), Instant::now());
-    }
-
     // 2. 定位 MSFX 模板（失败视为无模板，不阻塞）。
     let endpoint_key = RegKey::open(HKEY_LOCAL_MACHINE, endpoint_path)?;
     let (device_id, node_type) = endpoint_identity(&endpoint_key);
@@ -581,6 +582,13 @@ pub fn ensure_takeover_for_endpoint(endpoint_path: &str) -> Result<()> {
                     &guid_to_string(&CLSID_VXAPO_PRE_MIX),
                 )?;
                 let _ = write_key.delete_value(PKEY_FX_MODE_EFFECT_CLSID);
+            }
+            HealAction::ReplaceStreamOnly => {
+                let write_key = RegKey::open_for_write(HKEY_LOCAL_MACHINE, path)?;
+                write_key.write_sz(
+                    PKEY_FX_STREAM_EFFECT_CLSID,
+                    &guid_to_string(&CLSID_VXAPO_PRE_MIX),
+                )?;
             }
             HealAction::DeleteModeOnly => {
                 let write_key = RegKey::open_for_write(HKEY_LOCAL_MACHINE, path)?;
@@ -670,6 +678,11 @@ mod tests {
             msfx_heal_action(None, ms_mode, false),
             HealAction::DeleteModeOnly
         );
+        // 微软 StreamEffect + 第三方 ModeEffect → 只替换 stream，保留第三方 mode。
+        assert_eq!(
+            msfx_heal_action(ms_stream, third_party, true),
+            HealAction::ReplaceStreamOnly
+        );
         // 第三方一律不动（即使有 WMALFX 上下文残留，只要不是微软值也不动）。
         assert_eq!(
             msfx_heal_action(third_party, third_party, true),
@@ -679,7 +692,7 @@ mod tests {
     }
 
     #[test]
-    fn changes_to_backups_groups_by_path() {
+    fn changes_to_backups_records_key_and_value() {
         let path = r"SYSTEM\X\MSFX\0".to_string();
         let changes = vec![
             SysFxChange {
@@ -696,9 +709,12 @@ mod tests {
             },
         ];
         let backups = changes_to_backups(&changes);
-        assert_eq!(backups.len(), 1);
-        assert_eq!(backups[0].stream.as_deref(), Some(MS_CAPX_STREAM_CLSID));
-        assert_eq!(backups[0].mode.as_deref(), Some(MS_CAPX_MODE_CLSID));
+        assert_eq!(backups.len(), 2);
+        assert_eq!(backups[0].key_path, path);
+        assert_eq!(backups[0].value_name, PKEY_FX_STREAM_EFFECT_CLSID);
+        assert_eq!(backups[0].original.as_deref(), Some(MS_CAPX_STREAM_CLSID));
+        assert_eq!(backups[1].value_name, PKEY_FX_MODE_EFFECT_CLSID);
+        assert_eq!(backups[1].original.as_deref(), Some(MS_CAPX_MODE_CLSID));
     }
 
     #[test]
@@ -706,8 +722,8 @@ mod tests {
         // 端点重新枚举后备份指向的模板键消失：没有可恢复的值，跳过而非报错。
         let backups = vec![SysFxBackup {
             key_path: r"SOFTWARE\VxAPO\__absent_template__\FxProperties".to_string(),
-            stream: None,
-            mode: Some(MS_CAPX_MODE_CLSID.to_string()),
+            value_name: PKEY_FX_MODE_EFFECT_CLSID.to_string(),
+            original: Some(MS_CAPX_MODE_CLSID.to_string()),
         }];
         let changes = plan_msfx_restore(&backups).expect("缺失的模板键不算错误");
         assert!(changes.is_empty());
@@ -717,8 +733,8 @@ mod tests {
     fn backup_roundtrip() {
         let backups = vec![SysFxBackup {
             key_path: r"SYSTEM\A\MSFX\0".to_string(),
-            stream: Some(MS_CAPX_STREAM_CLSID.to_string()),
-            mode: None,
+            value_name: PKEY_FX_STREAM_EFFECT_CLSID.to_string(),
+            original: Some(MS_CAPX_STREAM_CLSID.to_string()),
         }];
         let encoded = encode_backups(&backups);
         let decoded = decode_backups(&encoded);
@@ -726,22 +742,25 @@ mod tests {
     }
 
     #[test]
-    fn backup_decode_handles_missing_mode() {
+    fn backup_decode_handles_missing_original() {
         let decoded = decode_backups(&[
-            r"SYSTEM\A\MSFX\1|{C9453E73-8C5C-4463-9984-AF8BAB2F5447}|-".to_string(),
+            r"SYSTEM\A\MSFX\1|{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},5|-".to_string(),
         ]);
         assert_eq!(decoded.len(), 1);
-        assert_eq!(decoded[0].stream.as_deref(), Some(MS_CAPX_STREAM_CLSID));
-        assert_eq!(decoded[0].mode, None);
+        assert_eq!(decoded[0].value_name, PKEY_FX_STREAM_EFFECT_CLSID);
+        assert_eq!(decoded[0].original, None);
     }
 
     #[test]
     fn encode_uses_dash_for_none() {
         let backups = vec![SysFxBackup {
             key_path: "K".to_string(),
-            stream: None,
-            mode: None,
+            value_name: PKEY_FX_MODE_EFFECT_CLSID.to_string(),
+            original: None,
         }];
-        assert_eq!(encode_backups(&backups), vec!["K|-|-"]);
+        assert_eq!(
+            encode_backups(&backups),
+            vec!["K|{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},6|-"]
+        );
     }
 }

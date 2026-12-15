@@ -199,12 +199,23 @@ pub(super) fn read_info_values(guid: &str) -> Result<HashMap<String, RegValue>> 
 pub(super) fn target_health(guid: &str) -> Result<bool> {
     let endpoint_path = find_endpoint_path(guid)?;
     let fx_path = format!("{endpoint_path}\\{FX_PROPERTIES_KEY}");
-    let version_ok = RegKey::open(HKEY_LOCAL_MACHINE, &fx_path)
-        .ok()
-        .and_then(|k| k.read_sz("version"))
+    let Some(fx_key) = RegKey::open(HKEY_LOCAL_MACHINE, &fx_path).ok() else {
+        return Ok(false);
+    };
+    let version_ok = fx_key
+        .read_sz("version")
         .map(|v| v == INSTALL_VERSION)
         .unwrap_or(false);
-    Ok(version_ok && child_apo_key_exists(guid))
+    if !version_ok || !child_apo_key_exists(guid) {
+        return Ok(false);
+    }
+    // 槽位仍指向 VxAPO：版本值与信息区还在但槽位被第三方接管时安装已不完整。
+    let slot_ok = ApoSlot::ALL.iter().any(|slot| {
+        fx_key
+            .read_sz(&slot.value_name())
+            .is_some_and(|v| is_vxapo_clsid(&v))
+    });
+    Ok(slot_ok)
 }
 
 pub(super) fn infer_mode(values: &HashMap<String, RegValue>) -> Option<InstallMode> {
