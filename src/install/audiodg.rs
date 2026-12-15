@@ -6,9 +6,7 @@
 
 use crate::sys::registry::RegKey;
 use crate::utils::vx_error::{Result, VxApoError};
-#[cfg(test)]
-use windows::Win32::System::Registry::HKEY;
-use windows::Win32::System::Registry::HKEY_LOCAL_MACHINE;
+use windows::Win32::System::Registry::{HKEY, HKEY_LOCAL_MACHINE};
 use windows::Win32::System::Services::SC_HANDLE;
 use windows::core::PWSTR;
 
@@ -22,25 +20,6 @@ const VALUE_NAME: &str = "DisableProtectedAudioDG";
 // 公开 API
 // ══════════════════════════════════════════════════════════════════════════════
 
-/// 检查保护是否已禁用。
-///
-/// 返回 `true`：DisableProtectedAudioDG 值存在且 == 1（允许第三方 APO 加载）。
-/// 返回 `false`：值不存在或 != 1（Windows 阻止第三方 APO 加载）。
-pub(crate) fn is_disabled() -> Result<bool> {
-    let key = match RegKey::open(HKEY_LOCAL_MACHINE, AUDIO_KEY_PATH) {
-        Ok(k) => k,
-        Err(_) => {
-            // 键不存在 → 未禁用。
-            return Ok(false);
-        }
-    };
-
-    match key.read_dword_value(VALUE_NAME) {
-        Ok(v) => Ok(v == 1),
-        Err(_) => Ok(false),
-    }
-}
-
 /// 设置 DisableProtectedAudioDG = 1（禁用保护，允许第三方加载）。
 ///
 /// 需要管理员权限（写入 HKLM）。
@@ -50,23 +29,42 @@ pub(crate) fn disable() -> Result<()> {
     Ok(())
 }
 
-/// 检查并确保允许加载，不允许时尝试修复。
+/// 检查第三方 APO 是否可加载（只读，不写注册表）。
 ///
-/// 由 object/apo.rs LockForProcess 调用。
-pub(crate) fn ensure_can_load() -> Result<()> {
-    // 进程内缓存：设置页/多流会瞬间调用大量 LockForProcess；该值安装后
-    // 已是 1（uninstall 会重启音频服务/进程），首查成功即缓存结果。
-    use std::sync::atomic::{AtomicBool, Ordering};
-    static DISABLED: AtomicBool = AtomicBool::new(false);
-    if DISABLED.load(Ordering::Relaxed) {
-        return Ok(());
+/// 由 object/apo/process.rs LockForProcess 调用。audiodg 以 LocalService 运行，
+/// 无 HKLM 写权限；`DisableProtectedAudioDG` 由管理员安装流程写入。运行期读到
+/// 未启用或读取失败时只记录告警与诊断日志，不阻断锁定。
+pub(crate) fn ensure_can_load() {
+    use std::sync::atomic::AtomicBool;
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    let _ = ensure_can_load_at(HKEY_LOCAL_MACHINE, AUDIO_KEY_PATH, &WARNED);
+}
+
+/// `ensure_can_load` 的可注入路径实现（测试用 HKCU 键）。
+fn ensure_can_load_at(
+    root: HKEY,
+    path: &str,
+    warned: &std::sync::atomic::AtomicBool,
+) -> Result<()> {
+    use std::sync::atomic::Ordering;
+    let disabled = match is_disabled_at(root, path) {
+        Ok(v) => v,
+        Err(e) => {
+            if !warned.swap(true, Ordering::Relaxed) {
+                log::warn!("LockForProcess: 读取 DisableProtectedAudioDG 失败：{e}");
+                crate::object::apo::config::diag_append(&format!(
+                    "ensure_can_load read-fail err={e}"
+                ));
+            }
+            return Ok(());
+        }
+    };
+    if !disabled && !warned.swap(true, Ordering::Relaxed) {
+        log::warn!(
+            "LockForProcess: DisableProtectedAudioDG 未启用，第三方 APO 可能被保护模式阻止加载（由管理员安装流程写入）"
+        );
+        crate::object::apo::config::diag_append("ensure_can_load not-disabled");
     }
-    if is_disabled()? {
-        DISABLED.store(true, Ordering::Relaxed);
-        return Ok(());
-    }
-    disable()?;
-    DISABLED.store(true, Ordering::Relaxed);
     Ok(())
 }
 
@@ -556,18 +554,12 @@ fn string_from_wide(p: PWSTR) -> String {
 ///
 /// 端点设备实例 ID 格式：
 /// - 播放端点：`SWD\MMDEVAPI\{0.0.0.00000000}.{endpoint-guid}`
-/// - 采集端点：`SWD\MMDEVAPI\{1.0.0.00000000}.{endpoint-guid}`
+/// - 采集端点：`SWD\MMDEVAPI\{0.0.1.00000000}.{endpoint-guid}`
 ///
 /// 与整服重启相比只影响目标端点，且 Windows 会保留其默认身份，
 /// 避免应用在重启后优先路由到其他设备。
 pub(crate) fn restart_endpoint_device(device_guid: &str, is_capture: bool) -> Result<()> {
-    let flow = if is_capture {
-        "1.0.0.00000000"
-    } else {
-        "0.0.0.00000000"
-    };
-    let guid = device_guid.trim_matches(|c| c == '{' || c == '}');
-    let instance_id = format!(r"SWD\MMDEVAPI\{{{flow}}}.{{{guid}}}");
+    let instance_id = endpoint_instance_id(device_guid, is_capture);
     let out = std::process::Command::new("pnputil")
         .args(["/restart-device", &instance_id])
         .output()
@@ -583,20 +575,42 @@ pub(crate) fn restart_endpoint_device(device_guid: &str, is_capture: bool) -> Re
     Ok(())
 }
 
+/// 播放端点的实例 ID 前缀（与 CLI `verify/trigger.rs` 及端点历史属性一致）。
+const ENDPOINT_FLOW_RENDER: &str = "0.0.0.00000000";
+/// 采集端点的实例 ID 前缀（与 CLI `verify/trigger.rs` 及端点历史属性一致）。
+const ENDPOINT_FLOW_CAPTURE: &str = "0.0.1.00000000";
+
+/// 构造端点设备实例 ID：`SWD\MMDEVAPI\{flow}.{guid}`。
+fn endpoint_instance_id(device_guid: &str, is_capture: bool) -> String {
+    let flow = if is_capture {
+        ENDPOINT_FLOW_CAPTURE
+    } else {
+        ENDPOINT_FLOW_RENDER
+    };
+    let guid = device_guid.trim_matches(|c| c == '{' || c == '}');
+    format!(r"SWD\MMDEVAPI\{{{flow}}}.{{{guid}}}")
+}
+
 // ══════════════════════════════════════════════════════════════════════════════
 // 内部辅助（测试用）
 // ══════════════════════════════════════════════════════════════════════════════
 
-/// 使用显式路径查询（测试注入 HKCU 路径验证逻辑）。
-#[cfg(test)]
+/// 使用显式路径查询（`is_disabled` 与测试注入 HKCU 路径共用）。
 fn is_disabled_at(root: HKEY, path: &str) -> Result<bool> {
-    let key = match RegKey::open(root, path) {
-        Ok(k) => k,
-        Err(_) => return Ok(false),
+    let key = match RegKey::open_if_exists(root, path) {
+        Ok(Some(k)) => k,
+        Ok(None) => return Ok(false),
+        Err(e) => return Err(e),
     };
     match key.read_dword_value(VALUE_NAME) {
         Ok(v) => Ok(v == 1),
-        Err(_) => Ok(false),
+        Err(e) => {
+            if crate::sys::registry::is_not_found_error(&e) {
+                Ok(false)
+            } else {
+                Err(e)
+            }
+        }
     }
 }
 
@@ -732,5 +746,146 @@ mod tests {
             "本机应至少有一个服务返回活跃依赖（否则无法覆盖填充路径）"
         );
         println!("active_dependents 实测：{non_empty:?}");
+    }
+
+    #[test]
+    fn is_disabled_at_returns_err_for_wrong_value_type() {
+        // 值类型不是 REG_DWORD 属于数据异常，必须返回 Err 而非当作未禁用。
+        let path = test_path("wrong_type");
+        let _ = crate::sys::registry::delete_tree(HKEY_CURRENT_USER, &path);
+        let key = RegKey::create(HKEY_CURRENT_USER, &path).unwrap();
+        key.write_sz(VALUE_NAME, "1").unwrap();
+        drop(key);
+        let result = is_disabled_at(HKEY_CURRENT_USER, &path);
+        let _ = crate::sys::registry::delete_tree(HKEY_CURRENT_USER, &path);
+        assert!(result.is_err(), "类型错误应返回 Err：{result:?}");
+    }
+
+    #[test]
+    fn is_disabled_at_returns_err_for_denied_key() {
+        use windows::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
+        use windows::Win32::Security::{DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR};
+        use windows::Win32::System::Registry::{
+            REG_SAM_FLAGS, RegGetKeySecurity, RegSetKeySecurity,
+        };
+        use windows::core::PCWSTR;
+
+        // WRITE_DAC | READ_CONTROL（windows 绑定未导出该常量）。
+        const KEY_WRITE_DAC: REG_SAM_FLAGS = REG_SAM_FLAGS(0x0004_0000 | 0x0002_0000);
+        let path = test_path("denied");
+        let _ = crate::sys::registry::delete_tree(HKEY_CURRENT_USER, &path);
+        let key = RegKey::create(HKEY_CURRENT_USER, &path).unwrap();
+        key.write_dword(VALUE_NAME, 1).unwrap();
+        drop(key);
+
+        // 打开写 DACL 句柄并备份原 DACL，测试结束恢复。
+        let hstring = windows::core::HSTRING::from(&path);
+        let mut handle = HKEY::default();
+        // SAFETY: HKCU 有效、path 存活，handle 为出参；仅申请写 DACL 权限。
+        let open_err = unsafe {
+            windows::Win32::System::Registry::RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                &hstring,
+                None,
+                KEY_WRITE_DAC,
+                &mut handle,
+            )
+        };
+        assert_eq!(open_err.0, 0, "打开写 DACL 失败：{open_err:?}");
+        let mut needed = 0u32;
+        // SAFETY: 首次查询只取所需大小，不写缓冲区。
+        let first =
+            unsafe { RegGetKeySecurity(handle, DACL_SECURITY_INFORMATION, None, &mut needed) };
+        assert_eq!(first.0, 122, "首次查询应返回 ERROR_INSUFFICIENT_BUFFER");
+        let mut original = vec![0u64; (needed as usize).div_ceil(8)];
+        // SAFETY: original 按 API 返回的大小分配且 8 字节对齐。
+        let second = unsafe {
+            RegGetKeySecurity(
+                handle,
+                DACL_SECURITY_INFORMATION,
+                Some(PSECURITY_DESCRIPTOR(original.as_mut_ptr() as *mut _)),
+                &mut needed,
+            )
+        };
+        assert_eq!(second.0, 0, "读取原 DACL 失败：{second:?}");
+
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        let sddl = windows::core::HSTRING::from("D:P(A;;KA;;;SY)(A;;KA;;;BA)");
+        // SAFETY: SDDL 文本为 NUL 结尾 HSTRING；sd 由 API 分配，下方 LocalFree 释放。
+        unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                PCWSTR(sddl.as_ptr()),
+                1,
+                &mut sd,
+                None,
+            )
+        }
+        .expect("SDDL 解析");
+        // SAFETY: sd 为有效安全描述符；handle 有效。
+        let set = unsafe { RegSetKeySecurity(handle, DACL_SECURITY_INFORMATION, sd) };
+        assert_eq!(set.0, 0, "设置 DACL 失败：{set:?}");
+        let result = is_disabled_at(HKEY_CURRENT_USER, &path);
+        // SAFETY: original 为原 DACL 副本，长度与格式由 API 给出。
+        let restore = unsafe {
+            RegSetKeySecurity(
+                handle,
+                DACL_SECURITY_INFORMATION,
+                PSECURITY_DESCRIPTOR(original.as_mut_ptr() as *mut _),
+            )
+        };
+        assert_eq!(restore.0, 0, "恢复 DACL 失败：{restore:?}");
+        // SAFETY: sd 由 ConvertStringSecurityDescriptorToSecurityDescriptorW 分配。
+        unsafe {
+            let _ = windows::Win32::Foundation::LocalFree(Some(
+                windows::Win32::Foundation::HLOCAL(sd.0),
+            ));
+        }
+        // SAFETY: handle 由上方 RegOpenKeyExW 成功返回，此处关闭一次。
+        unsafe {
+            let _ = windows::Win32::System::Registry::RegCloseKey(handle);
+        }
+        let _ = crate::sys::registry::delete_tree(HKEY_CURRENT_USER, &path);
+        assert!(result.is_err(), "权限被拒应返回 Err：{result:?}");
+    }
+
+    #[test]
+    fn ensure_can_load_never_writes_registry() {
+        use std::sync::atomic::AtomicBool;
+
+        // 未禁用：不写注册表，返回 Ok；重复调用不重复告警。
+        let path = test_path("ensure_not_disabled");
+        let _ = crate::sys::registry::delete_tree(HKEY_CURRENT_USER, &path);
+        let warned = AtomicBool::new(false);
+        assert!(
+            ensure_can_load_at(HKEY_CURRENT_USER, &path, &warned).is_ok(),
+            "未禁用时不阻断锁定"
+        );
+        assert!(
+            RegKey::open(HKEY_CURRENT_USER, &path).is_err(),
+            "ensure_can_load 只读：不得创建或写入键"
+        );
+        assert!(warned.load(std::sync::atomic::Ordering::Relaxed));
+
+        // 键不存在同样返回 Ok 且不创建键。
+        let missing = test_path("ensure_missing");
+        let _ = crate::sys::registry::delete_tree(HKEY_CURRENT_USER, &missing);
+        assert!(ensure_can_load_at(HKEY_CURRENT_USER, &missing, &warned).is_ok());
+        assert!(RegKey::open(HKEY_CURRENT_USER, &missing).is_err());
+    }
+
+    #[test]
+    fn endpoint_instance_id_uses_standard_flow_prefixes() {
+        // 采集端点与播放端点的实例 ID 前缀与 CLI verify/trigger 及端点历史一致。
+        assert_eq!(ENDPOINT_FLOW_RENDER, "0.0.0.00000000");
+        assert_eq!(ENDPOINT_FLOW_CAPTURE, "0.0.1.00000000");
+        let guid = "{07BE3684-52E4-41E7-AEFC-FF8C42BCC1DD}";
+        assert_eq!(
+            endpoint_instance_id(guid, false),
+            r"SWD\MMDEVAPI\{0.0.0.00000000}.{07BE3684-52E4-41E7-AEFC-FF8C42BCC1DD}"
+        );
+        assert_eq!(
+            endpoint_instance_id(guid, true),
+            r"SWD\MMDEVAPI\{0.0.1.00000000}.{07BE3684-52E4-41E7-AEFC-FF8C42BCC1DD}"
+        );
     }
 }

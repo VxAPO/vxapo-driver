@@ -26,6 +26,17 @@ fn err_from_hr(hr: windows::core::HRESULT) -> VxApoError {
     VxApoError::Registry(windows::core::Error::from_hresult(hr).to_string())
 }
 
+/// 判断错误是否为「键/值不存在」（Win32 错误码 2/3）。
+///
+/// `VxApoError::Registry` 保留系统错误文本，其中含 `(0x80070002)` / `(0x80070003)`。
+/// 调用方据此把「不存在」与「访问被拒」区分开。
+pub(crate) fn is_not_found_error(err: &VxApoError) -> bool {
+    match err {
+        VxApoError::Registry(msg) => msg.contains("0x80070002") || msg.contains("0x80070003"),
+        _ => false,
+    }
+}
+
 const SAM_READ: REG_SAM_FLAGS = REG_SAM_FLAGS(0x0002_0019); // KEY_READ = STANDARD_RIGHTS_READ | KEY_QUERY_VALUE | KEY_ENUMERATE_SUB_KEYS | KEY_NOTIFY
 const SAM_ALL: REG_SAM_FLAGS = REG_SAM_FLAGS(0x000F_003F); // KEY_ALL_ACCESS
 

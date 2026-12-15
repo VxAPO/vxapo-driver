@@ -423,8 +423,8 @@ pub(crate) fn lock_for_process(
         }
     }
 
-    // Step 7: 确保第三方 APO 可加载（DisableProtectedAudioDG）。
-    ensure_can_load().map_err(|e| windows::core::Error::from(HRESULT::from(e)))?;
+    // Step 7: 第三方 APO 可加载性检查（只读；未启用时告警并继续锁定）。
+    ensure_can_load();
 
     // Step 8()：Lock 末尾启动 watcher（config_path 已确定 + active_spec 基线就绪）。
     // PostMix 直通实例不启动 watcher（无配置可热重载，也避免双实例重复解析）。
