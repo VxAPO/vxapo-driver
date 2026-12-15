@@ -37,16 +37,23 @@ impl ConfigParser {
         ctx: &DspContext,
     ) -> Result<(Vec<Box<dyn Filter>>, SpecChain), ConfigError> {
         let path_ref = Path::new(path);
-        // 防御：配置文件缺失 = 无配置 passthrough（空链）。
+        // 配置文件缺失 = 无配置 passthrough（空链）；权限不足等其他读取错误按 IoError 上报。
         // 若按解析失败处理，新流 LockForProcess 会失败 → APO 不生效 → 无声
         // （实证：config.toml 被删后热重载保留旧链、新流直接无声）。
-        if !path_ref.exists() {
-            return Ok((Vec::new(), SpecChain::new()));
-        }
-        if std::fs::metadata(path_ref)
-            .map(|m| m.len() > MAX_CONFIG_FILE_SIZE)
-            .unwrap_or(false)
-        {
+        let metadata = match std::fs::metadata(path_ref) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok((Vec::new(), SpecChain::new()));
+            }
+            Err(e) => {
+                return Err(ConfigError::IoError {
+                    path: path_ref.display().to_string(),
+                    message: e.to_string(),
+                });
+            }
+        };
+        // 128KB 文件大小闸门（控制线程 IO 安全上限）。
+        if metadata.len() > MAX_CONFIG_FILE_SIZE {
             return Err(ConfigError::IoError {
                 path: path_ref.display().to_string(),
                 message: format!("config exceeds {} bytes", MAX_CONFIG_FILE_SIZE),
@@ -433,6 +440,28 @@ air = 0.5
         let before = samples.clone();
         filters[0].process(&mut samples, 8);
         assert_eq!(samples, before);
+    }
+
+    /// 配置文件缺失按空链返回；超过大小闸门按 IoError 上报。
+    #[test]
+    fn missing_file_is_empty_chain_and_oversize_is_io_error() {
+        let parser = ConfigParser::new();
+        let dir = std::env::temp_dir().join("vxapo_parser_gate_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let missing = dir.join("missing.toml");
+        let (filters, specs) = parser
+            .parse_file_with_spec(missing.to_str().unwrap(), &test_ctx())
+            .unwrap();
+        assert!(filters.is_empty() && specs.is_empty());
+
+        let big = dir.join("big.toml");
+        std::fs::write(&big, "x".repeat(MAX_CONFIG_FILE_SIZE as usize + 1)).unwrap();
+        let err = parser
+            .parse_file_with_spec(big.to_str().unwrap(), &test_ctx())
+            .unwrap_err();
+        assert!(err.to_string().contains("exceeds"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

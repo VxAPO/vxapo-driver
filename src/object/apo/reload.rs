@@ -220,21 +220,12 @@ pub(crate) fn hot_reload_impl(
     // RAII：任意提前返回路径（大小闸门/解析失败/spec 相同/二次过渡）都复位标志。
     let _reloading_clear = ReloadingClear { inner };
 
-    // 2. 128KB 文件大小闸门（控制线程 IO 安全上限，主文件提前短路）。
+    // 2. 锁外解析（不持有 mutex）：大小闸门在 parse_file_with_spec 内统一执行。
     let config_path = config_path
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
-    if std::fs::metadata(&config_path)
-        .map(|m| m.len() > crate::config::parser::MAX_CONFIG_FILE_SIZE)
-        .unwrap_or(false)
-    {
-        log::warn!("hot_reload: config exceeded 128KB — keeping old chain");
-        diag_append(&format!("RELOAD size-gate clsid={clsid:?}"));
-        return;
-    }
-
-    // 3. 锁外解析（不持有 mutex）。parse_file_with_spec 双返回。
+    // 3. parse_file_with_spec 双返回（滤波器列表 + spec 指纹）。
     let current_ctx = {
         inner
             .lock()
