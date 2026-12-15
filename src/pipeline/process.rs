@@ -123,13 +123,13 @@ pub fn process_audio(
 ) -> Result<()> {
     let in_ch = params.input_channels as usize;
     let out_ch = params.output_channels as usize;
-    // （审查 #12）：切片长度由 valid_frame_count 生成时，防御检查恒真，
-    // 必须先 clamp 到 max_frame_count 再构造切片，引擎违约时以截断代替越界。
+    // 引擎违约给出超过 max_frame_count 的帧数时以截断代替越界：
+    // frames 同时作为 BufferInfo 的帧数上限，切片与清零长度都按它截断。
     let frames = params.valid_frame_count.min(params.max_frame_count);
 
     for (input_prop, output_prop) in input_props.iter().zip(output_props.iter_mut()) {
-        let input_info = BufferInfo::from_prop(input_prop, in_ch);
-        let mut output_info = BufferInfo::from_prop_mut(output_prop, out_ch);
+        let input_info = BufferInfo::from_prop(input_prop, in_ch, frames);
+        let mut output_info = BufferInfo::from_prop_mut(output_prop, out_ch, frames);
 
         // Step 1: evaluate_buffer
         let (action, _) = evaluate_buffer(input_prop.u32BufferFlags, params.allow_silent_buffer);
@@ -150,7 +150,8 @@ pub fn process_audio(
         // “输出→下一帧输入”的自我反馈爆音（日志实证 in_peak≈30 @ in_flags=2）。
         let input_silent = input_prop.u32BufferFlags == BUFFER_SILENT;
         // SAFETY: BufferInfo 由引擎传来的 APO_CONNECTION_PROPERTY 构造，
-        // pBuffer 指向 u32ValidFrameCount 帧的交织数据（APO 契约），
+        // pBuffer 按 u32MaxFrameCount 分配（APO 契约），BufferInfo 已把帧数
+        // 截断到 frames <= max_frame_count，
         // 满足 as_slice/as_slice_mut 的“至少 total_samples() 个 f32”前提；
         // 输入输出分别来自不同的 CONNECTION_PROPERTY，不构成别名。
         let input_slice = unsafe { input_info.as_slice() };
@@ -261,6 +262,7 @@ pub fn process_audio(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sys::com::apo_types::BUFFER_INVALID;
 
     #[test]
     fn error_policy_bypass_copies_input() {
@@ -344,8 +346,8 @@ mod tests {
         assert_eq!(output_prop.u32ValidFrameCount, 4);
     }
 
-    /// 回归（审查 #12）：引擎违约给出超过 max_frame_count 的帧数时，
-    /// 先 clamp 再处理，切片构造处不越界，输出帧数按实际写入上报。
+    /// 引擎给出超过 max_frame_count 的帧数时，先截断再处理，
+    /// 切片构造处不越界，输出帧数按实际写入上报。
     #[test]
     fn process_audio_clamps_frames_to_max_frame_count() {
         let mut chain = Chain::new();
@@ -389,5 +391,160 @@ mod tests {
             "必须上报实际写入的 clamp 后帧数"
         );
         assert!(output_buf.iter().all(|&v| v == 0.0));
+    }
+
+    /// 引擎违约帧数同时出现在 BUFFER_INVALID（Skip）与 BUFFER_SILENT（Silent）分支时，
+    /// 清零与切片长度都按 max_frame_count 截断，输出缓冲哨兵尾部保持原值。
+    #[test]
+    fn process_audio_truncates_skip_and_silent_branches() {
+        for (flags, allow_silent) in [(BUFFER_INVALID, true), (BUFFER_SILENT, false)] {
+            let mut chain = Chain::new();
+            let stats = ProcessStatistics::new();
+            let mut input_backing = vec![7.0f32; 128];
+            let mut output_backing = vec![9.0f32; 128];
+            let input_prop = APO_CONNECTION_PROPERTY {
+                pBuffer: input_backing.as_mut_ptr() as usize,
+                u32ValidFrameCount: 99,
+                u32BufferFlags: flags,
+                u32Signature: 0,
+            };
+            let mut output_prop = APO_CONNECTION_PROPERTY {
+                pBuffer: output_backing.as_mut_ptr() as usize,
+                u32ValidFrameCount: 99,
+                u32BufferFlags: BUFFER_VALID,
+                u32Signature: 0,
+            };
+            let params = ProcessParams {
+                input_channels: 1,
+                output_channels: 1,
+                sample_rate: 48_000,
+                max_frame_count: 4,
+                valid_frame_count: 99,
+                error_policy: ErrorPolicy::Bypass,
+                allow_silent_buffer: allow_silent,
+            };
+            let mut temp = vec![vec![0.0f32; 4]; 1];
+            process_audio(
+                std::slice::from_ref(&input_prop),
+                std::slice::from_mut(&mut output_prop),
+                &params,
+                &mut chain,
+                &stats,
+                &mut temp,
+            )
+            .unwrap();
+            assert_eq!(output_prop.u32BufferFlags, BUFFER_SILENT);
+            assert_eq!(output_prop.u32ValidFrameCount, 4);
+            assert!(output_backing[..4].iter().all(|&v| v == 0.0));
+            assert!(
+                output_backing[4..].iter().all(|&v| v == 9.0),
+                "Skip/Silent 分支清零越界写入了哨兵尾部"
+            );
+        }
+    }
+
+    /// BUFFER_SILENT 允许处理（Process 分支）时，输入/输出切片长度按 max_frame_count 截断，
+    /// 处理与静音清零只触及前 max_frame_count 帧。
+    #[test]
+    fn process_audio_truncates_silent_process_branch() {
+        let mut chain = Chain::new();
+        let stats = ProcessStatistics::new();
+        let mut input_backing = vec![7.0f32; 128];
+        let mut output_backing = vec![9.0f32; 128];
+        let input_prop = APO_CONNECTION_PROPERTY {
+            pBuffer: input_backing.as_mut_ptr() as usize,
+            u32ValidFrameCount: 99,
+            u32BufferFlags: BUFFER_SILENT,
+            u32Signature: 0,
+        };
+        let mut output_prop = APO_CONNECTION_PROPERTY {
+            pBuffer: output_backing.as_mut_ptr() as usize,
+            u32ValidFrameCount: 99,
+            u32BufferFlags: BUFFER_VALID,
+            u32Signature: 0,
+        };
+        let params = ProcessParams {
+            input_channels: 1,
+            output_channels: 1,
+            sample_rate: 48_000,
+            max_frame_count: 4,
+            valid_frame_count: 99,
+            error_policy: ErrorPolicy::Bypass,
+            allow_silent_buffer: true,
+        };
+        let mut temp = vec![vec![0.0f32; 4]; 1];
+        process_audio(
+            std::slice::from_ref(&input_prop),
+            std::slice::from_mut(&mut output_prop),
+            &params,
+            &mut chain,
+            &stats,
+            &mut temp,
+        )
+        .unwrap();
+        assert_eq!(output_prop.u32BufferFlags, BUFFER_SILENT);
+        assert_eq!(output_prop.u32ValidFrameCount, 4);
+        assert!(output_backing[..4].iter().all(|&v| v == 0.0));
+        assert!(
+            output_backing[4..].iter().all(|&v| v == 9.0),
+            "Process 分支切片或清零越界写入了哨兵尾部"
+        );
+        assert!(
+            input_backing.iter().all(|&v| v == 7.0),
+            "输入缓冲应保持只读"
+        );
+    }
+
+    /// BUFFER_VALID 路径：输入/输出切片长度按 max_frame_count 截断，
+    /// 只读取前 max_frame_count 帧、只写前 max_frame_count 帧。
+    #[test]
+    fn process_audio_truncates_valid_slices() {
+        let mut chain = Chain::new();
+        let stats = ProcessStatistics::new();
+        let mut input_backing = vec![7.0f32; 128];
+        input_backing[..4].fill(1.0);
+        let mut output_backing = vec![9.0f32; 128];
+        let input_prop = APO_CONNECTION_PROPERTY {
+            pBuffer: input_backing.as_mut_ptr() as usize,
+            u32ValidFrameCount: 99,
+            u32BufferFlags: BUFFER_VALID,
+            u32Signature: 0,
+        };
+        let mut output_prop = APO_CONNECTION_PROPERTY {
+            pBuffer: output_backing.as_mut_ptr() as usize,
+            u32ValidFrameCount: 99,
+            u32BufferFlags: BUFFER_VALID,
+            u32Signature: 0,
+        };
+        let params = ProcessParams {
+            input_channels: 1,
+            output_channels: 1,
+            sample_rate: 48_000,
+            max_frame_count: 4,
+            valid_frame_count: 99,
+            error_policy: ErrorPolicy::Bypass,
+            allow_silent_buffer: true,
+        };
+        let mut temp = vec![vec![0.0f32; 4]; 1];
+        process_audio(
+            std::slice::from_ref(&input_prop),
+            std::slice::from_mut(&mut output_prop),
+            &params,
+            &mut chain,
+            &stats,
+            &mut temp,
+        )
+        .unwrap();
+        assert_eq!(output_prop.u32BufferFlags, BUFFER_VALID);
+        assert_eq!(output_prop.u32ValidFrameCount, 4);
+        assert!(output_backing[..4].iter().all(|&v| v == 1.0));
+        assert!(
+            output_backing[4..].iter().all(|&v| v == 9.0),
+            "输出切片越界写入了哨兵尾部"
+        );
+        assert!(
+            input_backing[4..].iter().all(|&v| v == 7.0),
+            "输入切片越界读取或改写"
+        );
     }
 }

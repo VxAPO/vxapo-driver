@@ -11,36 +11,47 @@ const SILENCE_THRESHOLD: f32 = 1e-10;
 /// 缓冲区信息，封装 APO_CONNECTION_PROPERTY 的字段。
 pub(crate) struct BufferInfo {
     pub ptr: *mut f32,
+    /// 有效帧数，按 `max_frames` 截断后的值。
     pub valid_frames: usize,
     #[allow(dead_code)] // 生产按 valid_frames 判静音，flags 供诊断
     pub flags: APO_BUFFER_FLAGS,
     pub channels: usize,
+    /// 帧数上限，即本次处理的 max_frame_count。
+    pub max_frames: usize,
 }
 
 impl BufferInfo {
-    pub fn from_prop(prop: &APO_CONNECTION_PROPERTY, channels: usize) -> Self {
+    pub fn from_prop(prop: &APO_CONNECTION_PROPERTY, channels: usize, max_frames: usize) -> Self {
         Self {
             ptr: prop.pBuffer as *mut f32,
-            valid_frames: prop.u32ValidFrameCount as usize,
+            valid_frames: (prop.u32ValidFrameCount as usize).min(max_frames),
             flags: prop.u32BufferFlags,
             channels,
+            max_frames,
         }
     }
 
-    pub fn from_prop_mut(prop: &mut APO_CONNECTION_PROPERTY, channels: usize) -> Self {
+    pub fn from_prop_mut(
+        prop: &mut APO_CONNECTION_PROPERTY,
+        channels: usize,
+        max_frames: usize,
+    ) -> Self {
         Self {
             ptr: prop.pBuffer as *mut f32,
-            valid_frames: prop.u32ValidFrameCount as usize,
+            valid_frames: (prop.u32ValidFrameCount as usize).min(max_frames),
             flags: prop.u32BufferFlags,
             channels,
+            max_frames,
         }
     }
 
     pub fn total_samples(&self) -> usize {
-        self.valid_frames * self.channels
+        self.valid_frames.min(self.max_frames) * self.channels
     }
 
     /// 交织格式连续切片。
+    ///
+    /// 切片长度按 `max_frames` 截断后的帧数计算。
     ///
     /// # Safety
     /// 调用方必须保证 ptr 指向至少 total_samples() 个 f32 元素。
@@ -51,6 +62,8 @@ impl BufferInfo {
 
     /// 交织格式连续可变切片。
     ///
+    /// 切片长度按 `max_frames` 截断后的帧数计算。
+    ///
     /// # Safety
     /// 调用方必须保证 ptr 指向至少 total_samples() 个 f32 元素。
     pub unsafe fn as_slice_mut(&mut self) -> &mut [f32] {
@@ -60,6 +73,8 @@ impl BufferInfo {
     }
 
     /// 清零缓冲区。
+    ///
+    /// 清零长度按 `max_frames` 截断后的帧数计算。
     pub fn zero(&mut self) {
         // SAFETY: ptr 由构造方保证指向 total_samples() 个已初始化的 f32（见
         // as_slice/as_slice_mut 的契约），&mut self 保证此处独占访问；
@@ -176,5 +191,43 @@ mod tests {
         copy_buffers(&src, &mut b, 2);
         assert_eq!(b[0][0], 5.0);
         assert_eq!(b[1][1], 8.0);
+    }
+
+    /// 引擎给出超过 max_frames 的帧数时，`zero()` 只清零截断后的样本，哨兵尾部保持原值。
+    #[test]
+    fn zero_truncates_to_max_frames() {
+        let mut backing = vec![9.0f32; 128];
+        let prop = APO_CONNECTION_PROPERTY {
+            pBuffer: backing.as_mut_ptr() as usize,
+            u32ValidFrameCount: 99,
+            u32BufferFlags: BUFFER_VALID,
+            u32Signature: 0,
+        };
+        let mut info = BufferInfo::from_prop(&prop, 1, 4);
+        assert_eq!(info.total_samples(), 4);
+        info.zero();
+        assert!(backing[..4].iter().all(|&v| v == 0.0));
+        assert!(backing[4..].iter().all(|&v| v == 9.0), "哨兵尾部被越界写入");
+    }
+
+    /// 帧数截断同时作用于 `as_slice` / `as_slice_mut` 的切片长度。
+    #[test]
+    fn slices_truncate_to_max_frames() {
+        let mut backing = vec![1.0f32; 128];
+        let mut prop = APO_CONNECTION_PROPERTY {
+            pBuffer: backing.as_mut_ptr() as usize,
+            u32ValidFrameCount: 99,
+            u32BufferFlags: BUFFER_VALID,
+            u32Signature: 0,
+        };
+        let info = BufferInfo::from_prop(&prop, 2, 4);
+        assert_eq!(info.valid_frames, 4);
+        assert_eq!(info.total_samples(), 8);
+        // SAFETY: backing 长度为 128，远大于 total_samples()=8。
+        assert_eq!(unsafe { info.as_slice() }.len(), 8);
+
+        let mut info_mut = BufferInfo::from_prop_mut(&mut prop, 2, 4);
+        // SAFETY: backing 长度为 128，远大于 total_samples()=8，且 &mut info_mut 独占。
+        assert_eq!(unsafe { info_mut.as_slice_mut() }.len(), 8);
     }
 }
