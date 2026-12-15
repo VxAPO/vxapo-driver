@@ -17,6 +17,7 @@ pub mod test_pipe;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use windows::Win32::Foundation::HANDLE;
 use windows::core::Result;
 
 use crate::object::apo::child::ChildApo;
@@ -55,10 +56,10 @@ pub struct ApoObject {
     /// Arc<Mutex>：spawn 线程可 clone（hot_reload 独立访问）。
     pub(crate) config_path: Arc<Mutex<String>>,
     /// watcher 运行时状态（外部驱动模型）：Lock 末尾启动 / Unlock 停止。
-    /// Arc<Mutex>：&self 可写（#[implement] 无 &mut Foo）；spawn 时 clone 后传入线程。
+    /// Arc<Mutex>：&self 可写（#[implement] 无 &mut Foo）；访问集中在 start/stop 路径。
     watcher_state: Arc<Mutex<WatcherState>>,
-    /// 重载请求事件句柄的原子镜像（RT 侧只读 + SetEvent，避免取锁）。
-    /// 0 表示 watcher 未运行；非 0 为 `HANDLE` 指针值。
+    /// 重载请求事件句柄的原子镜像（auto-reset）：`ApoObject::new` 创建，Drop 关闭。
+    /// RT 侧只读 + SetEvent；watcher 周期只借用同一句柄。0 表示创建失败。
     reload_event: AtomicUsize,
     /// 子 APO：Initialize 创建，失败降级 None。
     /// Arc<Mutex>：&self 可写 + 控制线程（Initialize/Lock/Unlock）持有；
@@ -70,6 +71,7 @@ pub struct ApoObject {
 impl ApoObject {
     pub fn new(clsid: GUID) -> Self {
         ref_count::increment();
+        let reload_event = reload::create_reload_event();
         Self {
             clsid,
             state_cell: StateCell::new(),
@@ -79,7 +81,7 @@ impl ApoObject {
             process_stats: ProcessStatistics::new(),
             config_path: Arc::new(Mutex::new(DEFAULT_CONFIG_PATH.to_owned())),
             watcher_state: Arc::new(Mutex::new(WatcherState::default())),
-            reload_event: AtomicUsize::new(0),
+            reload_event: AtomicUsize::new(reload_event),
             child_apo: Arc::new(Mutex::new(None)),
         }
     }
@@ -90,12 +92,10 @@ impl ApoObject {
     pub(crate) fn signal_reload(&self) {
         let raw = self.reload_event.load(Ordering::Acquire);
         if raw != 0 {
-            // SAFETY: reload_event 在 watcher 运行期间有效；stop_watcher 在 join
-            // watcher 线程之后才清零并关闭句柄，RT 路径只在 Locked 状态进入，与 Unlock 串行。
+            // SAFETY: `raw` 非 0 时为 `ApoObject::new` 创建的事件句柄，对象存活期间
+            // 全程有效；watcher 周期只借用该句柄，关闭发生在对象 Drop 时。
             let _ = unsafe {
-                windows::Win32::System::Threading::SetEvent(windows::Win32::Foundation::HANDLE(
-                    raw as *mut core::ffi::c_void,
-                ))
+                windows::Win32::System::Threading::SetEvent(HANDLE(raw as *mut core::ffi::c_void))
             };
         }
     }
@@ -103,6 +103,9 @@ impl ApoObject {
 
 impl Drop for ApoObject {
     fn drop(&mut self) {
+        // 先停 watcher 并 join，确保后续句柄关闭时没有 watcher 线程访问。
+        reload::stop_watcher_state(&self.watcher_state);
+        reload::close_reload_event(&self.reload_event);
         ref_count::decrement();
     }
 }
