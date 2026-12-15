@@ -171,7 +171,7 @@ fn rt_pending_reload_without_transition_signals_event() {
 }
 
 /// 过渡/旁通路径的帧截断计数：`record_rt_call` 在 `clamped=true` 时计 1，
-/// 正常帧不计；`Unlock` 日志读取并清零该计数。
+/// 正常帧不计；`Unlock` 日志读取并清零该计数。记录首列为调用序号，与截断计数相互独立。
 #[test]
 fn rt_record_rt_call_counts_clamped_frames() {
     let apo = ApoObject::new(CLSID_VXAPO_PRE_MIX);
@@ -179,7 +179,6 @@ fn rt_record_rt_call_counts_clamped_frames() {
         let mut inner = apo.mutex.lock().unwrap();
         record_rt_call(
             &mut inner,
-            0,
             4,
             true,
             BUFFER_VALID.0 as u32,
@@ -189,7 +188,6 @@ fn rt_record_rt_call_counts_clamped_frames() {
         );
         record_rt_call(
             &mut inner,
-            0,
             4,
             false,
             BUFFER_VALID.0 as u32,
@@ -198,7 +196,49 @@ fn rt_record_rt_call_counts_clamped_frames() {
             0.0,
         );
         assert_eq!(inner.frame_count_clamped, 1);
+        assert_eq!(inner.last_calls[0].0, 1);
+        assert_eq!(inner.last_calls[1].0, 2);
         inner.frame_count_clamped = 0;
+    }
+}
+
+/// 调用记录首列是同一锁定周期内从 1 起递增的调用序号，高水位携带对应调用的序号与输入峰值。
+#[test]
+fn record_rt_call_uses_call_sequence_not_wall_clock() {
+    let apo = ApoObject::new(CLSID_VXAPO_PRE_MIX);
+    {
+        let mut inner = apo.mutex.lock().unwrap();
+        assert_eq!(inner.last_call_idx, 0);
+        assert_eq!(inner.hot_call_seq, 0);
+        record_rt_call(
+            &mut inner,
+            480,
+            false,
+            BUFFER_VALID.0 as u32,
+            0.25,
+            BUFFER_VALID.0 as u32,
+            0.5,
+        );
+        record_rt_call(
+            &mut inner,
+            240,
+            false,
+            BUFFER_VALID.0 as u32,
+            0.75,
+            BUFFER_VALID.0 as u32,
+            0.6,
+        );
+        assert_eq!(inner.last_calls[0].0, 1);
+        assert_eq!(inner.last_calls[1].0, 2);
+        assert_eq!(inner.last_calls[0].1, 480);
+        assert_eq!(inner.last_calls[1].1, 240);
+        assert_eq!(inner.last_calls[0].3, 0.25);
+        assert_eq!(inner.last_calls[0].5, 0.5);
+        assert_eq!(inner.last_call_idx, 2);
+        // 输出峰值 0.6 > 0.5，高水位归属第二次调用。
+        assert_eq!(inner.hot_call_seq, 2);
+        assert_eq!(inner.hot_in_peak, 0.75);
+        assert_eq!(inner.hot_out_peak, 0.6);
     }
 }
 

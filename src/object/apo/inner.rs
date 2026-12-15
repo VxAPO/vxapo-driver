@@ -32,25 +32,24 @@ pub struct ApoObjectInner {
     /// 临时 RT 转储（诊断）：内存缓冲 + 剩余帧数 + 落盘路径。
     /// 实时路径只写内存；Unlock（控制线程）统一落盘，避免磁盘 I/O 干扰实时流。
     pub rt_dump: Option<(std::path::PathBuf, Vec<f32>, usize)>,
-    /// 本次锁流内 RT 单次调用的最长耗时（ms，诊断：排查实时欠载）。
-    pub rt_max_call_ms: u64,
     /// 启动淡入总长度（采样）：流建立初期引擎可能仍在加载目标 APO 链，
     /// 直接播会产生“首秒断续慢速”。先静音保持再线性淡入，听感为“加载完再播”。
     pub startup_fade_total: usize,
     /// 启动淡入剩余采样数。
     pub startup_fade_remaining: usize,
     /// 最近几次 APOProcess 调用记录（诊断，RT 固定数组零分配）：
-    /// `(秒, 输入帧数, 输入 flags, 输入峰值, 输出 flags, 输出峰值)`，Unlock 时随日志输出，
-    /// 用于区分“浏览器/引擎注入超大输入”与“DSP 自身数值爆炸”（诊断增强）。
+    /// `(调用序号, 输入帧数, 输入 flags, 输入峰值, 输出 flags, 输出峰值)`，序号在同一
+    /// 锁定周期内从 1 起逐次递增，Unlock 时随日志输出，用于区分“浏览器/引擎注入超大
+    /// 输入”与“DSP 自身数值爆炸”（诊断增强）。
     pub last_calls: [(u64, u32, u32, f32, u32, f32); 8],
-    /// `last_calls` 环形写索引（自增，取模即可）。
+    /// 已记录的 RT 调用次数，取模得到 `last_calls` 环形写索引，加 1 即下一次调用的序号。
     pub last_call_idx: u64,
     /// 锁定周期内输出峰值高水位（RT 写、Unlock 读， 诊断）。
     pub hot_out_peak: f32,
     /// 高水位对应帧的输入峰值。
     pub hot_in_peak: f32,
-    /// 高水位对应帧的时间戳（秒）。
-    pub hot_secs: u64,
+    /// 高水位对应帧的调用序号（同一锁定周期内从 1 起递增）。
+    pub hot_call_seq: u64,
     /// 输入标志为 BUFFER_SILENT 但内容非零（引擎脏静音缓冲）的调用次数（诊断）。
     pub silent_dirty_calls: u32,
     /// 脏静音缓冲中输入峰值的最大值。
@@ -81,14 +80,13 @@ impl ApoObjectInner {
             active_spec: Vec::new(),
             last_lock_key: None,
             rt_dump: None,
-            rt_max_call_ms: 0,
             startup_fade_total: 0,
             startup_fade_remaining: 0,
             last_calls: [(0, 0, 0, 0.0, 0, 0.0); 8],
             last_call_idx: 0,
             hot_out_peak: 0.0,
             hot_in_peak: 0.0,
-            hot_secs: 0,
+            hot_call_seq: 0,
             silent_dirty_calls: 0,
             silent_dirty_max_in: 0.0,
             frame_count_clamped: 0,
