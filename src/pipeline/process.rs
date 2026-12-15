@@ -52,23 +52,51 @@ impl Default for ProcessStatistics {
 /// 覆盖式旁路复制：`dst[i] = src[i]`（memmove 语义，允许 in-place 重叠）+ 尾部清零。
 ///
 /// 三处兜底共用（错误恢复 / 缓冲不就绪 / 过渡旁通）：输入输出可能是同一块
-/// in-place 缓冲，`copy_from_slice` 在重叠时是 UB；逐元素拷贝等价 memmove。
+/// in-place 缓冲，`copy_from_slice` 在重叠时是 UB；`ptr::copy` 允许任意重叠。
 pub(crate) fn bypass_copy(src: &[f32], dst: &mut [f32]) {
-    let copy_len = src.len().min(dst.len());
-    #[allow(clippy::manual_memcpy)]
-    for i in 0..copy_len {
-        dst[i] = src[i];
+    // SAFETY: src 与 dst 分别来自有效切片，长度覆盖 copy_len；
+    // ptr::copy 按 memmove 语义处理重叠区间。
+    unsafe {
+        bypass_copy_raw(src.as_ptr(), dst.as_mut_ptr(), src.len(), dst.len());
     }
-    if dst.len() > copy_len {
-        dst[copy_len..].fill(0.0);
+}
+
+/// 裸指针版覆盖式旁路复制：从 `src` 复制 `min(src_len, dst_len)` 个元素到 `dst`，
+/// 其余 `dst` 尾部清零。memmove 语义，输入输出可指向同一块缓冲。
+///
+/// # Safety
+/// `src` 可读至少 `src_len` 个 f32，`dst` 可写至少 `dst_len` 个 f32；
+/// 两者重叠时由 `ptr::copy` 按 memmove 语义处理。
+pub(crate) unsafe fn bypass_copy_raw(
+    src: *const f32,
+    dst: *mut f32,
+    src_len: usize,
+    dst_len: usize,
+) {
+    let copy_len = src_len.min(dst_len);
+    // SAFETY: 调用方契约保证 src 可读 src_len、dst 可写 dst_len；
+    // ptr::copy 处理重叠，write_bytes 只写 copy_len 之后的尾部。
+    unsafe {
+        std::ptr::copy(src, dst, copy_len);
+        if dst_len > copy_len {
+            std::ptr::write_bytes(dst.add(copy_len), 0, dst_len - copy_len);
+        }
     }
 }
 
 /// 统一错误恢复：链处理失败时按策略恢复输出。
-pub fn apply_error_policy(
+///
+/// 裸指针接口供 in-place 场景使用，输入与输出可重叠。
+///
+/// # Safety
+/// `input` 可读至少 `input_len` 个 f32，`output` 可写至少 `output_len` 个 f32；
+/// 两者重叠时 Bypass 分支由 `bypass_copy_raw` 按 memmove 语义处理。
+pub unsafe fn apply_error_policy_raw(
     result: Result<()>,
-    input_slice: &[f32],
-    output_buffer: &mut [f32],
+    input: *const f32,
+    input_len: usize,
+    output: *mut f32,
+    output_len: usize,
     policy: ErrorPolicy,
     stats: &ProcessStatistics,
 ) {
@@ -77,9 +105,16 @@ pub fn apply_error_policy(
         Err(_) => {
             stats.error_count.fetch_add(1, Ordering::Relaxed);
             match policy {
-                ErrorPolicy::Bypass => bypass_copy(input_slice, output_buffer),
+                // SAFETY: 调用方契约保证 input/output 容量覆盖各自长度，
+                // bypass_copy_raw 按 memmove 语义处理重叠区间。
+                ErrorPolicy::Bypass => unsafe {
+                    bypass_copy_raw(input, output, input_len, output_len);
+                },
                 ErrorPolicy::Silence => {
-                    output_buffer.fill(0.0);
+                    // SAFETY: 调用方契约保证 output 可写至少 output_len 个 f32。
+                    unsafe {
+                        std::ptr::write_bytes(output, 0, output_len);
+                    }
                 }
             }
         }
@@ -87,32 +122,53 @@ pub fn apply_error_policy(
 }
 
 /// 对单个 Chain 执行完整的交织→去交织→处理→交织流程。
+///
+/// `in_channels` 与 `out_channels` 分开给出：过渡路径的端点可能 in != out，
+/// 输入按 `in_channels` 去交织，输出按 `out_channels` 交织；`out_channels > in_channels`
+/// 时后通道清零，mono → 多声道时第 1 路复制第 0 路（与 `process_audio` 同一扩展规则）。
 pub fn process_chain_interleaved(
     chain: &mut Chain,
     input: &[f32],
     output: &mut [f32],
-    channels: usize,
+    in_channels: usize,
+    out_channels: usize,
     frame_count: usize,
     temp: &mut [Vec<f32>],
 ) -> Result<()> {
     // 防御：过渡路径可能收到超过平面缓冲容量的帧数，
     // 直接旁通而不是 panic，避免 audiodg 崩溃/连锁静音。
     let io_ok = frame_count
-        .checked_mul(channels)
-        .is_some_and(|n| n <= input.len() && n <= output.len());
-    let ready =
-        temp.len() >= channels && temp[..channels].iter().all(|b| b.len() >= frame_count) && io_ok;
-    if !ready {
+        .checked_mul(in_channels)
+        .is_some_and(|n| n <= input.len())
+        && frame_count
+            .checked_mul(out_channels)
+            .is_some_and(|n| n <= output.len());
+    let temp_ok = temp.len() >= in_channels
+        && temp[..in_channels].iter().all(|b| b.len() >= frame_count)
+        && temp.len() >= out_channels
+        && temp[..out_channels].iter().all(|b| b.len() >= frame_count);
+    if !(io_ok && temp_ok) {
         bypass_copy(input, output);
         return Ok(());
     }
-    deinterleave_into(input, temp, channels, frame_count);
-    chain.process(temp, frame_count)?;
-    interleave_from_guarded(temp, output, channels, frame_count);
+    deinterleave_into(input, temp, in_channels, frame_count);
+    // 输出通道扩展：后通道清零 + mono 上混（与 process_audio 的 Step 3 一致）。
+    for ch in temp.iter_mut().take(out_channels).skip(in_channels) {
+        ch[..frame_count].fill(0.0);
+    }
+    if in_channels == 1 && out_channels >= 2 {
+        let (first, rest) = temp.split_at_mut(1);
+        rest[0][..frame_count].copy_from_slice(&first[0][..frame_count]);
+    }
+    chain.process(&mut temp[..out_channels], frame_count)?;
+    interleave_from_guarded(&temp[..out_channels], output, out_channels, frame_count);
     Ok(())
 }
 
-/// APOProcess 正常模式的完整处理流程。
+/// 正常模式的完整处理流程。
+///
+/// 输入先按 `in_ch` 复制到 `temp_buffers` 平面缓冲并释放输入借用，之后才建输出 `&mut` 切片，
+/// 因此 in-place 场景（输入输出指向同一块缓冲）不存在共享与独占引用并存。
 pub fn process_audio(
     input_props: &[APO_CONNECTION_PROPERTY],
     output_props: &mut [APO_CONNECTION_PROPERTY],
@@ -149,38 +205,39 @@ pub fn process_audio(
         // 残留的可能是我们自己上一帧的输出；若按有效数据处理会形成
         // “输出→下一帧输入”的自我反馈爆音（日志实证 in_peak≈30 @ in_flags=2）。
         let input_silent = input_prop.u32BufferFlags == BUFFER_SILENT;
-        // SAFETY: BufferInfo 由引擎传来的 APO_CONNECTION_PROPERTY 构造，
-        // pBuffer 按 u32MaxFrameCount 分配（APO 契约），BufferInfo 已把帧数
-        // 截断到 frames <= max_frame_count，
-        // 满足 as_slice/as_slice_mut 的“至少 total_samples() 个 f32”前提；
-        // 输入输出分别来自不同的 CONNECTION_PROPERTY，不构成别名。
-        let input_slice = unsafe { input_info.as_slice() };
-        // SAFETY: &mut output_info 保证对这段输出的独占访问，与其他借用不重叠。
-        let output_slice = unsafe { output_info.as_slice_mut() };
+        // 输入与输出的借用不同时存活：输入仅在去交织步骤内借用，输出 `&mut`
+        // 在 DSP 与交织步骤才构造。in-place 场景两者指向同一块缓冲，
+        // 不会出现共享引用与独占引用并存。
+        let input_ptr = input_info.ptr;
+        let input_len = input_info.total_samples();
+        let output_ptr = output_info.ptr;
+        let output_len = output_info.total_samples();
 
         // 防御（多流崩溃根因）：引擎传入的帧数偶尔会超过按
         // max_frame_count 分配的临时缓冲。此时直通而非 panic，避免 audiodg 崩溃。
-        let input_ok = frames
-            .checked_mul(in_ch)
-            .is_some_and(|n| n <= input_slice.len());
-        let output_ok = frames
-            .checked_mul(out_ch)
-            .is_some_and(|n| n <= output_slice.len());
+        let input_ok = frames.checked_mul(in_ch).is_some_and(|n| n <= input_len);
+        let output_ok = frames.checked_mul(out_ch).is_some_and(|n| n <= output_len);
         let deinterleave_ready = temp_buffers.len() >= in_ch
             && temp_buffers[..in_ch].iter().all(|b| b.len() >= frames)
             && input_ok
             && output_ok;
         if !deinterleave_ready {
-            let copy_len = input_slice.len().min(output_slice.len());
-            apply_error_policy(
-                Err(crate::utils::vx_error::VxApoError::internal(
-                    "temp buffer smaller than valid frame count",
-                )),
-                input_slice,
-                output_slice,
-                ErrorPolicy::Bypass,
-                stats,
-            );
+            let copy_len = input_len.min(output_len);
+            // SAFETY: input_info / output_info 的 total_samples() 不超过各自引擎缓冲容量，
+            // 两者可重叠，bypass_copy_raw 按 memmove 语义处理。
+            unsafe {
+                apply_error_policy_raw(
+                    Err(crate::utils::vx_error::VxApoError::internal(
+                        "temp buffer smaller than valid frame count",
+                    )),
+                    input_ptr,
+                    input_len,
+                    output_ptr,
+                    output_len,
+                    ErrorPolicy::Bypass,
+                    stats,
+                );
+            }
             output_prop.u32BufferFlags = BUFFER_VALID;
             // 帧数须如实上报：输出缓冲装不下 frames 时，只报实际写入的帧数。
             output_prop.u32ValidFrameCount = (copy_len / out_ch.max(1)) as u32;
@@ -193,6 +250,10 @@ pub fn process_audio(
                 ch[..frames].fill(0.0);
             }
         } else {
+            // SAFETY: BufferInfo 由引擎传来的 APO_CONNECTION_PROPERTY 构造，
+            // pBuffer 按 u32MaxFrameCount 分配（APO 契约），BufferInfo 已把帧数
+            // 截断到 frames <= max_frame_count，total_samples() 不超过引擎缓冲容量。
+            let input_slice = unsafe { input_info.as_slice() };
             deinterleave_into(input_slice, &mut temp_buffers[..in_ch], in_ch, frames);
         }
 
@@ -221,15 +282,25 @@ pub fn process_audio(
             chain.process(&mut temp_buffers[..active_ch], frames)
         };
 
+        // SAFETY: output_info 的 total_samples() 不超过输出缓冲容量，
+        // &mut output_info 保证独占访问；输入借用在上方使用完毕后已释放。
+        let output_slice = unsafe { output_info.as_slice_mut() };
+
         // Step 5: 错误恢复
         if result.is_err() {
-            apply_error_policy(
-                result,
-                input_slice,
-                output_slice,
-                params.error_policy,
-                stats,
-            );
+            // SAFETY: 输入与输出的 total_samples() 不超过各自引擎缓冲容量，
+            // 两者可重叠，bypass_copy_raw 按 memmove 语义处理。
+            unsafe {
+                apply_error_policy_raw(
+                    result,
+                    input_ptr,
+                    input_len,
+                    output_ptr,
+                    output_len,
+                    params.error_policy,
+                    stats,
+                );
+            }
             output_prop.u32BufferFlags = match params.error_policy {
                 ErrorPolicy::Bypass => BUFFER_VALID,
                 ErrorPolicy::Silence => BUFFER_SILENT,
@@ -267,26 +338,44 @@ mod tests {
     #[test]
     fn error_policy_bypass_copies_input() {
         let stats = ProcessStatistics::new();
-        let mut out = vec![0.0; 4];
+        let input = [1.0f32, 2.0, 3.0, 4.0];
+        let mut out = [0.0f32; 4];
         let result: Result<()> = Err(crate::utils::vx_error::VxApoError::internal("test"));
-        apply_error_policy(
-            result,
-            &[1.0, 2.0, 3.0, 4.0],
-            &mut out,
-            ErrorPolicy::Bypass,
-            &stats,
-        );
-        assert_eq!(out, vec![1.0, 2.0, 3.0, 4.0]);
+        // SAFETY: input 与 out 为不同分配、长度均为 4，裸指针接口只读写 4 个元素。
+        unsafe {
+            apply_error_policy_raw(
+                result,
+                input.as_ptr(),
+                input.len(),
+                out.as_mut_ptr(),
+                out.len(),
+                ErrorPolicy::Bypass,
+                &stats,
+            );
+        }
+        assert_eq!(out, [1.0, 2.0, 3.0, 4.0]);
         assert_eq!(stats.error_count.load(Ordering::Relaxed), 1);
     }
 
     #[test]
     fn error_policy_silence_zeroes() {
         let stats = ProcessStatistics::new();
-        let mut out = vec![1.0; 4];
+        let input = [9.0f32; 4];
+        let mut out = [1.0f32; 4];
         let result: Result<()> = Err(crate::utils::vx_error::VxApoError::internal("test"));
-        apply_error_policy(result, &[9.0; 4], &mut out, ErrorPolicy::Silence, &stats);
-        assert_eq!(out, vec![0.0; 4]);
+        // SAFETY: input 与 out 为不同分配、长度均为 4，Silence 分支只清零 out。
+        unsafe {
+            apply_error_policy_raw(
+                result,
+                input.as_ptr(),
+                input.len(),
+                out.as_mut_ptr(),
+                out.len(),
+                ErrorPolicy::Silence,
+                &stats,
+            );
+        }
+        assert_eq!(out, [0.0; 4]);
     }
 
     #[test]
@@ -295,8 +384,121 @@ mod tests {
         let input = vec![1.0, 2.0, 3.0, 4.0];
         let mut output = vec![0.0; 4];
         let mut temp = vec![vec![0.0; 4]; 2];
-        process_chain_interleaved(&mut chain, &input, &mut output, 2, 2, &mut temp).unwrap();
+        process_chain_interleaved(&mut chain, &input, &mut output, 2, 2, 2, &mut temp).unwrap();
         assert_eq!(input, output);
+    }
+
+    /// 过渡路径 in_ch != out_ch：按 in_ch 去交织、按 out_ch 交织，
+    /// 后通道清零且 mono 上混复制到第 1 路。
+    #[test]
+    fn process_chain_interleaved_channel_expansion() {
+        let mut chain = Chain::new();
+        // 2 帧 2 声道：帧 0 = (1,2)，帧 1 = (3,4)。
+        let input = vec![1.0, 2.0, 3.0, 4.0];
+        let mut output = vec![9.0; 12];
+        let mut temp = vec![vec![0.0; 2]; 6];
+        process_chain_interleaved(&mut chain, &input, &mut output, 2, 6, 2, &mut temp).unwrap();
+        assert_eq!(
+            output,
+            vec![1.0, 2.0, 0.0, 0.0, 0.0, 0.0, 3.0, 4.0, 0.0, 0.0, 0.0, 0.0]
+        );
+
+        // mono → 6 声道：第 1 路复制第 0 路。
+        let input = vec![1.0, 2.0];
+        let mut output = vec![9.0; 12];
+        let mut temp = vec![vec![0.0; 2]; 6];
+        process_chain_interleaved(&mut chain, &input, &mut output, 1, 6, 2, &mut temp).unwrap();
+        assert_eq!(
+            output,
+            vec![1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 2.0, 2.0, 0.0, 0.0, 0.0, 0.0]
+        );
+    }
+
+    /// in-place 场景：输入与输出指向同一块缓冲，处理结果正确且不 panic。
+    #[test]
+    fn process_audio_in_place_same_buffer() {
+        use crate::pipeline::dsp::filter::Filter;
+
+        #[derive(Debug)]
+        struct Double;
+        impl Filter for Double {
+            fn process(&mut self, samples: &mut [Vec<f32>], frame_count: usize) {
+                for ch in samples.iter_mut() {
+                    for v in ch[..frame_count].iter_mut() {
+                        *v *= 2.0;
+                    }
+                }
+            }
+            fn initialize(
+                &mut self,
+                _sample_rate: u32,
+                _channel_names: &[String],
+            ) -> Option<Vec<String>> {
+                None
+            }
+        }
+
+        let mut chain = Chain::new();
+        chain.add_filter(Box::new(Double)).unwrap();
+        let stats = ProcessStatistics::new();
+        let mut buf = vec![1.0f32, 2.0, 3.0, 4.0];
+        let ptr = buf.as_mut_ptr() as usize;
+        let input_prop = APO_CONNECTION_PROPERTY {
+            pBuffer: ptr,
+            u32ValidFrameCount: 2,
+            u32BufferFlags: BUFFER_VALID,
+            u32Signature: 0,
+        };
+        let mut output_prop = APO_CONNECTION_PROPERTY {
+            pBuffer: ptr,
+            u32ValidFrameCount: 2,
+            u32BufferFlags: BUFFER_VALID,
+            u32Signature: 0,
+        };
+        let params = ProcessParams {
+            input_channels: 2,
+            output_channels: 2,
+            sample_rate: 48_000,
+            max_frame_count: 2,
+            valid_frame_count: 2,
+            error_policy: ErrorPolicy::Bypass,
+            allow_silent_buffer: true,
+        };
+        let mut temp = vec![vec![0.0f32; 2]; 2];
+        process_audio(
+            std::slice::from_ref(&input_prop),
+            std::slice::from_mut(&mut output_prop),
+            &params,
+            &mut chain,
+            &stats,
+            &mut temp,
+        )
+        .unwrap();
+        assert_eq!(buf, vec![2.0, 4.0, 6.0, 8.0]);
+        assert_eq!(output_prop.u32BufferFlags, BUFFER_VALID);
+        assert_eq!(output_prop.u32ValidFrameCount, 2);
+    }
+
+    /// bypass_copy 为 memmove 语义：dst = src[1..] 部分重叠时结果与 copy_within 一致。
+    #[test]
+    fn bypass_copy_handles_partial_overlap() {
+        let src = [1.0f32, 2.0, 3.0, 4.0, 5.0];
+        let mut dst = [0.0f32; 4];
+        // SAFETY: src 与 dst 为不同分配、长度分别为 5 与 4，
+        // bypass_copy_raw 只读 src[..4]、写 dst[..4]。
+        unsafe {
+            bypass_copy_raw(src.as_ptr(), dst.as_mut_ptr(), src.len(), dst.len());
+        }
+        assert_eq!(dst, [1.0, 2.0, 3.0, 4.0]);
+
+        // 同缓冲内前移重叠：dst = src[1..]（memmove 语义，源区间被目标覆盖前已读出）。
+        let mut buf = [1.0f32, 2.0, 3.0, 4.0, 5.0];
+        // SAFETY: buf 长度 5，src = buf[1..]（4 元素）可读，dst = buf[..4] 可写；
+        // 区间重叠，ptr::copy 按 memmove 语义处理。
+        unsafe {
+            bypass_copy_raw(buf.as_ptr().add(1), buf.as_mut_ptr(), 4, 4);
+        }
+        assert_eq!(buf, [2.0, 3.0, 4.0, 5.0, 5.0]);
     }
 
     /// 回归：引擎标记 BUFFER_SILENT 但缓冲内残留大数值（脏静音缓冲）时，
