@@ -317,7 +317,7 @@ mod tests {
                 assert!(is_rt_context());
             }
             // 回归（缺陷 A）：内层守卫 Drop 后，外层仍在 ⇒ 必须仍处于 RT 上下文。
-            // 原实现用布尔量 + 无计数，这里会假性退出，故该断言曾长期缺失。
+            // 上下文用 thread-local 深度计数，单布尔量会在内层 Drop 时假性退出。
             assert!(
                 is_rt_context(),
                 "内层守卫 Drop 不得清掉外层仍有效的 RT 上下文"
