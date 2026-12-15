@@ -7,18 +7,15 @@
 //!    低频支路干净直通，高频支路进 M/S 处理；
 //! 2. Mid 走空气吸收（高频架 4k~5.5k + 二阶 Bessel 低通 10k~16k，
 //!    中频不动、极高频按 f² 曲线陡削），把中置人声推远；
-//!    Side 增强量由 `gain` 控制（0→1×，1→+1.5×），带动态包络
-//!    （10ms 攻击 / 120ms 释放，强侧自动收增益）和 ITD 去相关
-//!    （线性相位 FIR 分频，仅 1.5kHz 以上泛音区走左 +5 / 右 +7
-//!    样本时间差；中低频增强直通保持实体感）；侧输出再走
-//!    `air_side` 空气吸收（先高频补偿后吸收，与 mid 同曲线）；
-//! 3. 处理增量（air + 侧增强相对原始高频的差）先过一阶高通
-//!    （截止 = 分频点，6dB/oct），再 tanh 限幅，最后乘 `mix`；
-//!    原始高频与限幅增量同步延迟 1 样本叠加，保持同一时间基准；
+//!    Side 不增不减，只做 ITD 去相关（线性相位 FIR 分频，仅 1.5kHz 以上
+//!    泛音区按 `side_itd` 缩放分数延迟；中低频侧内容直通保持实体感）；
+//! 3. 处理增量（air + 侧相对原始高频的差）先过一阶高通
+//!    （截止 = 分频点，6dB/oct）；原始高频与增量同步延迟 1 样本叠加，
+//!    保持同一时间基准；
 //! 4. 低频 + 高频叠加后输出端软膝限幅兜底。
 //!
-//! config 语法（EAPO 风格）：
-//! `Wide: Gain 0.0 Air 0.354331 Mix 0.6 Crossover 200`
+//! 配置模型（`[[effects]] type = "wide"`）：`gain` / `air` / `side_itd` /
+//! `crossover_hz`。
 
 use crate::pipeline::dsp::biquad::{BiquadCoeffs, BiquadState, BiquadType, compute_coeffs};
 use crate::pipeline::dsp::filter::Filter;
@@ -84,14 +81,6 @@ const ITD_BUF_LEN: usize = 2048;
 /// ITD 作用频率下限（Hz）：仅 1.5kHz 以上侧泛音区走时间差去相关，
 /// 中低频侧增强直通，保持实体感。分离用线性相位 FIR。
 const SIDE_ITD_CROSSOVER_HZ: f32 = 1500.0;
-/// 动态 M/S：侧通道包络阈值（超过后开始收增益）。
-const SIDE_DYN_THRESHOLD: f32 = 0.2;
-/// 动态 M/S：包络压缩比指数（0.55 ≈ 2:1 软膝）。
-const SIDE_DYN_RATIO: f32 = 0.55;
-/// 动态 M/S：包络攻击时间（s，慢攻避免瞬态触发过度压缩）。
-const SIDE_DYN_ATTACK_SECS: f32 = 0.010;
-/// 动态 M/S：包络释放时间（s）。
-const SIDE_DYN_RELEASE_SECS: f32 = 0.12;
 /// 空气吸收：高频架增益范围（air 0→1：-0.5dB → -3.5dB）。
 const AIR_SHELF_GAIN_MIN_DB: f32 = -0.5;
 const AIR_SHELF_GAIN_MAX_DB: f32 = -3.5;
@@ -511,9 +500,6 @@ pub struct WideFilter {
     /// 上一帧的限幅增量（与原始信号同步延迟 1 样本，保证同基准叠加）。
     dl_prev_l: f32,
     dl_prev_r: f32,
-    side_attack_c: f32,
-    side_release_c: f32,
-    side_env: f32,
     fir: FirSplit,
 }
 
@@ -544,9 +530,6 @@ impl WideFilter {
             orig_hr: 0.0,
             dl_prev_l: 0.0,
             dl_prev_r: 0.0,
-            side_attack_c: 0.01,
-            side_release_c: 0.0001,
-            side_env: 0.0,
             fir: FirSplit::new(vec![1.0], 0),
         }
     }
@@ -618,9 +601,6 @@ impl Filter for WideFilter {
         self.orig_hr = 0.0;
         self.dl_prev_l = 0.0;
         self.dl_prev_r = 0.0;
-        self.side_attack_c = 1.0 - (-1.0 / (SIDE_DYN_ATTACK_SECS * sr)).exp();
-        self.side_release_c = 1.0 - (-1.0 / (SIDE_DYN_RELEASE_SECS * sr)).exp();
-        self.side_env = 0.0;
 
         let ir = design_lowpass_ir(xover, sample_rate, wide_fir_len(sample_rate, xover));
         self.fir = FirSplit::new(ir, 2);
@@ -668,24 +648,11 @@ impl Filter for WideFilter {
             let hl = self.align_hl.process(hl);
             let hr = self.align_hr.process(hr);
 
-            // 动态 M/S：侧通道包络跟随，强侧信号自动收增益（防削波、保留动态）。
-            let side_abs = side_h.abs();
-            if side_abs > self.side_env {
-                self.side_env += self.side_attack_c * (side_abs - self.side_env);
-            } else {
-                self.side_env += self.side_release_c * (side_abs - self.side_env);
-            }
-            let gr = if self.side_env > SIDE_DYN_THRESHOLD {
-                (SIDE_DYN_THRESHOLD / self.side_env).powf(SIDE_DYN_RATIO)
-            } else {
-                1.0
-            };
             // 侧通道按频率分流（线性相位 FIR，1.5kHz）：
             // 侧通道去相关：**1.5kHz 以上**做侧向时间差（左 +5 / 右 +7 采样），
             // 1.5kHz 以下直通保实体感（线性相位 FIR 分离，相位干净）。
             // 干湿比 α = side_itd：α=0 完全不动相位，α=1 全额时间差。
             // 侧通道不提升、不衰减，低频部分也不被单独动。
-            let _ = gr;
             let (side_low, side_top) = self.side_fir.split_channel(0, side_h);
             // 强度旋钮 = 高通段的**分数延迟长度**（0 = 不动相位）。
             // 纯延迟不改变幅度，因此没有干湿相加的带内抵消（α≈0.5 保持稳定），
@@ -762,7 +729,6 @@ impl Filter for WideFilter {
         self.low_shelf_r.clear();
         self.dl_prev_l = 0.0;
         self.dl_prev_r = 0.0;
-        self.side_env = 0.0;
     }
 }
 
