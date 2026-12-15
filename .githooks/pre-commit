@@ -1,10 +1,11 @@
 #!/bin/sh
-# 提交前门禁：格式 + 注释纪律。任一未过则拒绝提交。
+# 提交前门禁：格式 + clippy + 注释纪律。任一未过则拒绝提交。
 #
 # 本 hook 不随 clone 传播，新克隆的机器先执行一次：
 #     git config core.hooksPath .githooks
 #
 # 只检查，不自动改写。自动 fmt 会把未预期的改动混进提交、掩盖真实内容。
+# Rust 检查只在暂存区含 Rust 文件时运行；纯文档提交只查注释纪律。
 
 set -e
 
@@ -21,8 +22,10 @@ if command -v node >/dev/null 2>&1 && [ -f scripts/check-comments.mjs ]; then
     fi
 fi
 
-# ── Rust 格式 ──
-if command -v cargo >/dev/null 2>&1; then
+# 暂存区是否含 Rust 文件
+STAGED_RS=$(git diff --cached --name-only --diff-filter=ACMR | grep -E "\.rs$|Cargo\.toml$|Cargo\.lock$|rustfmt\.toml$|rust-toolchain\.toml$" || true)
+if [ -n "$STAGED_RS" ] && command -v cargo >/dev/null 2>&1; then
+    # ── Rust 格式 ──
     if ! cargo fmt --all -- --check >/dev/null 2>&1; then
         echo "" >&2
         echo "✗ cargo fmt 检查未通过，提交被拒绝。" >&2
@@ -32,10 +35,8 @@ if command -v cargo >/dev/null 2>&1; then
         echo "" >&2
         exit 1
     fi
-fi
 
-# ── Rust clippy（告警即失败）──
-if command -v cargo >/dev/null 2>&1; then
+    # ── Rust clippy（告警即失败）──
     if ! cargo clippy --all-targets -- -D warnings >/dev/null 2>&1; then
         echo "" >&2
         echo "✗ cargo clippy 未通过，提交被拒绝。" >&2
