@@ -1,7 +1,7 @@
 //! pipeline/dsp/peq_hybrid.rs — 混合式 PEQ
 //!
-//! peaking 段：200 Hz 分频，`Fc < CROSSOVER_HZ` 走 IIR biquad 级联；
-//! `Fc >= CROSSOVER_HZ` 由采样率自适应最小相位 FIR 承担。
+//! peaking 段：按 `PeqParams.crossover_hz` 分频（缺省 200 Hz），
+//! `Fc < crossover_hz` 走 IIR biquad 级联，`Fc >= crossover_hz` 由采样率自适应最小相位 FIR 承担。
 //! shelf/pass 段：RBJ biquad 解析精确，永远走 IIR（零延迟、零逼近误差）。
 //! 级联结构：`输入 → IIR（按 fc 升序）→ 最小相位 FIR → 输出`。
 //!
@@ -16,7 +16,6 @@ use crate::pipeline::dsp::biquad::{BiquadType, compute_coeffs};
 use crate::pipeline::dsp::filter::Filter;
 use crate::pipeline::dsp::fir::PartitionedFir;
 use crate::pipeline::dsp::math::warn_rate_limited;
-use crate::pipeline::dsp::model::CROSSOVER_HZ;
 
 // ── 参数模型（随实现；聚合见 `dsp::model` 的 re-export）────────────────────
 
@@ -221,7 +220,7 @@ enum PeqFir {
 #[derive(Debug)]
 pub struct HybridPeqFilter {
     params: PeqParams,
-    /// 低频段 biquad（fc < CROSSOVER_HZ，按 fc 升序）。
+    /// 低频段 biquad（fc < crossover_hz，按 fc 升序）。
     iir: Vec<Biquad>,
     /// FIR 执行引擎。
     fir: PeqFir,
@@ -278,12 +277,13 @@ impl Filter for HybridPeqFilter {
             return None;
         }
 
-        // 1) 段按 fc 升序；IIR = fc < CROSSOVER_HZ（200.0 整归 FIR）。
+        // 1) 段按 fc 升序；分频点取配置的 `crossover_hz`（缺省 200 Hz）。
+        let crossover = self.params.crossover_hz;
         let mut bands = self.params.bands.clone();
         bands.sort_by(|a, b| a.fc.total_cmp(&b.fc));
         self.iir = bands
             .iter()
-            .filter(|b| in_iir_band(b, CROSSOVER_HZ, sample_rate))
+            .filter(|b| in_iir_band(b, crossover, sample_rate))
             .filter_map(|b| {
                 let c = Biquad::from_band(b, sample_rate);
                 if c.is_none() {
@@ -469,7 +469,7 @@ impl Filter for HybridPeqFilter {
 ///   就是这些滤波器的解析精确解，FIR 只是逼近，且 IIR 延迟为 0、CPU 更低。
 /// - peaking 段维持既有混合逻辑：
 ///   - `Fc < 分频点` → IIR（低频主责任）；
-///   - `Fc == 分频点`（200.0）→ FIR（定稿：分频点归属高频路径）；
+///   - `Fc == 分频点` → FIR（分频点归属高频路径）；
 ///   - `Fc > 分频点` 且影响范围**实质跨过**分频点（分频点处 |dB| > 0.25）→ 也进
 ///     IIR：宽 Q 段的低频泄漏由 biquad 解析精确实现，避免 FIR 低频分辨率不足
 ///     （1024 点 @48k = 46.9 Hz/bin）造成的衔接误差；其余段由 FIR 主实现，

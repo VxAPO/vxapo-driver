@@ -2,7 +2,7 @@
 #![allow(clippy::needless_range_loop)]
 
 use super::*;
-use crate::pipeline::dsp::model::{PeqBand, PeqBandType};
+use crate::pipeline::dsp::model::{CROSSOVER_HZ, PeqBand, PeqBandType};
 
 fn sr_amp(filter: &mut HybridPeqFilter, freq: f32, amp: f32, sr: u32, frames: usize) -> f32 {
     let mut samples = vec![vec![0.0f32; frames], vec![0.0f32; frames]];
@@ -259,6 +259,35 @@ fn wide_q_crossing_band_goes_to_iir() {
     });
     f.initialize(48000, &["L".into()]);
     assert_eq!(f.iir.len(), 2, "250/q0.6 与 400/q2.0 应进 IIR，300/q8 不进");
+}
+
+/// 分频点来自 `PeqParams.crossover_hz`：500 Hz 分频时 fc=300 的窄段走 IIR，
+/// 200 Hz 分频时同段走 FIR。
+#[test]
+fn configured_crossover_routes_peaking_band() {
+    let band = PeqBand {
+        fc: 300.0,
+        gain_db: -6.0,
+        q: 8.0,
+        kind: PeqBandType::Peaking,
+    };
+    let mut low_crossover = HybridPeqFilter::new(PeqParams {
+        crossover_hz: 200.0,
+        bands: vec![band],
+    });
+    low_crossover.initialize(48000, &["L".into()]);
+    assert_eq!(
+        low_crossover.iir.len(),
+        0,
+        "200 Hz 分频下 300 Hz 窄段走 FIR"
+    );
+
+    let mut high_crossover = HybridPeqFilter::new(PeqParams {
+        crossover_hz: 500.0,
+        bands: vec![band],
+    });
+    high_crossover.initialize(48000, &["L".into()]);
+    assert_eq!(high_crossover.iir.len(), 1, "500 Hz 分频下 300 Hz 段走 IIR");
 }
 
 #[test]

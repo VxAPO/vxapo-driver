@@ -142,15 +142,15 @@ fn build_chain(
             }
         }
 
-        // 可合并：启用中的 peq，且与上一个 peq 声道作用域一致。
+        // 可合并：启用中的 peq，且与上一个 peq 声道作用域与分频点都一致。
+        // 分频点不同的块各自成组，避免后一块的 crossover_hz 覆盖前一块。
         let mergeable = match &effect.params {
             EffectParams::Peq(p) if effect.enabled => Some((p.crossover_hz, p.bands.clone())),
             _ => None,
         };
         if let Some((crossover, bands)) = mergeable {
             match &mut pending {
-                Some((ch, cro, acc)) if *ch == effect.channels => {
-                    *cro = crossover;
+                Some((ch, cro, acc)) if *ch == effect.channels && *cro == crossover => {
                     acc.extend(bands);
                     continue;
                 }
@@ -316,6 +316,36 @@ air = 0.5
             "spec 应含 fc=4000: {}",
             specs[0]
         );
+    }
+
+    /// 相邻 peq 块分频点不同时各自成组，不互相覆盖 crossover_hz。
+    #[test]
+    fn adjacent_peq_blocks_with_different_crossover_do_not_merge() {
+        let toml = concat!(
+            "[[effects]]\n",
+            "type = \"peq\"\n",
+            "crossover_hz = 200\n",
+            "[[effects.bands]]\n",
+            "fc = 1000\n",
+            "gain_db = 3\n",
+            "q = 1.5\n",
+            "\n",
+            "[[effects]]\n",
+            "type = \"peq\"\n",
+            "crossover_hz = 500\n",
+            "[[effects.bands]]\n",
+            "fc = 4000\n",
+            "gain_db = 1\n",
+            "q = 1\n",
+        );
+        let parser = ConfigParser::new();
+        let (filters, specs) = parser
+            .parse_content_with_spec(toml, &test_ctx(), Path::new("t"))
+            .expect("valid config");
+        assert_eq!(filters.len(), 2, "分频点不同应各自成组");
+        assert_eq!(specs.len(), 2);
+        assert!(specs[0].contains("crossover=200.000000"), "{}", specs[0]);
+        assert!(specs[1].contains("crossover=500.000000"), "{}", specs[1]);
     }
 
     #[test]
