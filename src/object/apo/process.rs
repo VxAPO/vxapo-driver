@@ -18,6 +18,7 @@ use crate::pipeline::chain::Chain;
 use crate::pipeline::context::PipelineContext;
 use crate::pipeline::dsp::filter::{DeviceType, DspContext, ProcessingStage};
 use crate::pipeline::dsp::math::init_audio_thread;
+use crate::pipeline::dsp::transition::mix_interleaved_frame;
 use crate::pipeline::format::{AudioFormat, extract_format, resolve_channel_mask};
 use crate::pipeline::process::{ProcessParams, process_audio, process_chain_interleaved};
 use crate::pipeline::realtime::contract::RtGuard;
@@ -827,15 +828,14 @@ impl ApoObject {
                     max_frames,
                 )
             };
-            for f in 0..frames {
-                let factor = transition.as_mut().and_then(|p| p.advance()).unwrap_or(1.0);
-                let inv_factor = 1.0 - factor;
-                for c in 0..out_ch {
-                    let idx = f * out_ch + c;
-                    let old_v = if old_ready { tbuf_old[idx] } else { 0.0 };
-                    out_slice[idx] = old_v * inv_factor + tbuf_new[idx] * factor;
-                }
-            }
+            mix_interleaved_frame(
+                out_slice,
+                old_ready.then_some(tbuf_old.as_slice()),
+                tbuf_new.as_slice(),
+                frames,
+                out_ch,
+                &mut transition,
+            );
             // 流启动淡入（静音保持 + 线性淡入，见 LockForProcess）。
             if inner_ref.startup_fade_remaining > 0 {
                 inner_ref.apply_startup_fade(out_slice, frames, out_ch);

@@ -10,8 +10,7 @@
 //! `counter = 0` 得 0.0（纯旧链），`counter = length` 得 1.0（纯新链）。
 //! `counter >= length` 时直接返回 1.0，规避浮点精度问题。
 //!
-//! 混合函数用裸指针签名，避开借用检查在热路径上的开销。
-//! 本模块运行在实时音频线程，纯数值计算，无堆分配。
+//! 混合函数用切片签名，逐帧推进过渡并做纯数值计算，无堆分配。
 
 // ══════════════════════════════════════════════════════════════════════════════
 // 升余弦混合因子
@@ -46,74 +45,57 @@ pub fn raised_cosine(counter: u32, length: u32) -> f32 {
 }
 
 // ══════════════════════════════════════════════════════════════════════════════
-// 混合函数（裸指针签名）
+// 交织缓冲混合
 // ══════════════════════════════════════════════════════════════════════════════
 
-/// 对两个平面缓冲区进行线性混合（逐采样）。
+/// 对交织缓冲执行过渡混合，并逐采样帧推进过渡状态。
+///
+/// 每帧先调用 `transition.advance()` 取当前混合因子：
 ///
 /// ```text
-/// output[f] = old[f] *(1.0 - factor) + new[f] * factor
+/// output[f][c] = old[f][c] * (1.0 - factor) + new[f][c] * factor
 /// ```
+///
+/// - `factor` 为 0.0 时输出旧链，1.0 时输出新链。
+/// - `transition` 为 `None` 或已结束（`advance()` 返回 `None`）时按 1.0 处理。
+/// - `old` 为 `None` 表示旧链输出不可用，旧链分量按 0.0 参与混合。
+///
+/// 缓冲按交织布局 `[frame * out_channels + channel]` 排列。
 ///
 /// # 参数
 ///
-/// - `old_samples`：旧配置输出（长度 = `frame_count`）
-/// - `new_samples`：新配置输出（长度 = `frame_count`）
-/// - `output`：混合结果写入目标（长度 ≥ `frame_count`）
-/// - `frame_count`：本帧采样数
-/// - `factor`：混合因子（0.0 = 100% old，1.0 = 100% new）
+/// - `out`：混合结果写入目标
+/// - `old`：旧链输出；`None` 表示旧链不可用
+/// - `new`：新链输出
+/// - `frames`：本帧采样帧数
+/// - `out_channels`：输出通道数
+/// - `transition`：过渡状态
 ///
 /// # 实时安全
 ///
-/// 纯数值计算，无分配。
-///
-/// # Safety
-///
-/// 所有指针必须有效且指向至少 `frame_count` 个 `f32` 元素。
-/// 调用方保证不发生越界访问。
-#[inline]
-#[cfg(test)]
-pub unsafe fn mix_buffers(
-    old_samples: *const f32,
-    new_samples: *const f32,
-    output: *mut f32,
-    frame_count: usize,
-    factor: f32,
+/// 纯数值计算与状态推进，无分配、无锁、无 I/O。
+pub(crate) fn mix_interleaved_frame(
+    out: &mut [f32],
+    old: Option<&[f32]>,
+    new: &[f32],
+    frames: usize,
+    out_channels: usize,
+    transition: &mut Option<SmoothingProvider>,
 ) {
-    let inv_factor = 1.0 - factor;
-
-    for f in 0..frame_count {
-        // SAFETY: 调用方契约：三个指针均指向至少 frame_count 个有效 f32，
-        // f < frame_count，add(f) 与解引用均在界内。
-        unsafe {
-            let old = *old_samples.add(f);
-            let new = *new_samples.add(f);
-            *output.add(f) = old * inv_factor + new * factor;
-        }
-    }
-}
-
-/// 对整个平面缓冲区（多通道）进行过渡混合。
-///
-/// 逐通道调用 `mix_buffers`。
-///
-/// # 实时安全
-///
-/// 纯数值计算，无分配。
-#[cfg(test)]
-pub fn mix_plane_buffers(
-    old_buffers: &[Vec<f32>],
-    new_buffers: &[Vec<f32>],
-    output: &mut [Vec<f32>],
-    frame_count: usize,
-    factor: f32,
-) {
-    let channels = old_buffers.len().min(new_buffers.len()).min(output.len());
-    let inv_factor = 1.0 - factor;
-
-    for c in 0..channels {
-        for f in 0..frame_count {
-            output[c][f] = old_buffers[c][f] * inv_factor + new_buffers[c][f] * factor;
+    for f in 0..frames {
+        let factor = transition
+            .as_mut()
+            .and_then(SmoothingProvider::advance)
+            .unwrap_or(1.0);
+        let inv_factor = 1.0 - factor;
+        let base = f * out_channels;
+        for c in 0..out_channels {
+            let idx = base + c;
+            let old_v = old.and_then(|buf| buf.get(idx)).copied().unwrap_or(0.0);
+            let new_v = new.get(idx).copied().unwrap_or(0.0);
+            if let Some(slot) = out.get_mut(idx) {
+                *slot = old_v * inv_factor + new_v * factor;
+            }
         }
     }
 }
@@ -321,105 +303,143 @@ mod tests {
         }
     }
 
-    // ── mix_buffers（裸指针） ────────────────────────────────────────────────
+    // ── mix_interleaved_frame ───────────────────────────────────────────────
 
-    #[test]
-    fn mix_buffers_factor_zero() {
-        let old = vec![1.0f32, 2.0, 3.0, 4.0];
-        let new = [10.0f32, 20.0, 30.0, 40.0];
-        let mut output = vec![0.0f32; 4];
-
-        // SAFETY: 三个 Vec 在本作用域内存活且长度均为 4（len=4 不越界）；
-        // output 与 old/new 是不同分配，不存在别名。
-        unsafe {
-            mix_buffers(old.as_ptr(), new.as_ptr(), output.as_mut_ptr(), 4, 0.0);
+    /// 构造处于指定推进步数的过渡状态：下一次 `advance()` 返回
+    /// `raised_cosine(counter, length)`。
+    fn transition_at(counter: u32, length: u32) -> Option<SmoothingProvider> {
+        let mut sp = SmoothingProvider::new(length);
+        sp.begin();
+        for _ in 0..counter {
+            sp.advance();
         }
-
-        // factor=0.0 → 100% old
-        assert_eq!(output, old);
+        Some(sp)
     }
 
     #[test]
-    fn mix_buffers_factor_one() {
+    fn mix_interleaved_factor_zero_is_old() {
         let old = [1.0f32, 2.0, 3.0, 4.0];
         let new = [10.0f32, 20.0, 30.0, 40.0];
-        let mut output = vec![0.0f32; 4];
+        let mut out = [0.0f32; 4];
+        let mut transition = transition_at(0, 100);
 
-        // SAFETY: 长度匹配（len=4），输入输出缓冲区不重叠。
-        unsafe {
-            mix_buffers(old.as_ptr(), new.as_ptr(), output.as_mut_ptr(), 4, 1.0);
-        }
-
-        // factor=1.0 → 100% new
-        assert_eq!(output, new);
+        // 单帧 4 通道：一帧内各通道共用同一因子（counter=0 → factor=0）。
+        mix_interleaved_frame(&mut out, Some(&old), &new, 1, 4, &mut transition);
+        assert_eq!(out, old);
     }
 
     #[test]
-    fn mix_buffers_factor_half() {
+    fn mix_interleaved_factor_one_is_new() {
+        let old = [1.0f32, 2.0, 3.0, 4.0];
+        let new = [10.0f32, 20.0, 30.0, 40.0];
+        let mut out = [0.0f32; 4];
+        let mut transition = transition_at(100, 100);
+
+        // 单帧 4 通道：counter=length → factor=1.0。
+        mix_interleaved_frame(&mut out, Some(&old), &new, 1, 4, &mut transition);
+        assert_eq!(out, new);
+    }
+
+    #[test]
+    fn mix_interleaved_factor_half() {
         let old = [0.0f32, 0.0, 0.0, 0.0];
         let new = [2.0f32, 4.0, 6.0, 8.0];
-        let mut output = vec![0.0f32; 4];
+        let mut out = [0.0f32; 4];
+        let mut transition = transition_at(50, 100);
 
-        // SAFETY: 长度匹配（len=4），输入输出缓冲区不重叠。
-        unsafe {
-            mix_buffers(old.as_ptr(), new.as_ptr(), output.as_mut_ptr(), 4, 0.5);
+        // 单帧 4 通道：counter=length/2 → factor=0.5。
+        mix_interleaved_frame(&mut out, Some(&old), &new, 1, 4, &mut transition);
+        for (v, expected) in out.iter().zip([1.0f32, 2.0, 3.0, 4.0]) {
+            assert!((v - expected).abs() < 1e-4, "expected {expected}, got {v}");
         }
-
-        // factor=0.5 → 50% of each
-        assert_eq!(output, vec![1.0, 2.0, 3.0, 4.0]);
     }
 
     #[test]
-    fn mix_buffers_partial_frame() {
+    fn mix_interleaved_partial_frame() {
         let old = [1.0f32; 8];
         let new = [3.0f32; 8];
-        let mut output = vec![0.0f32; 8];
+        let mut out = [0.0f32; 8];
+        let mut transition = transition_at(50, 100);
 
-        // SAFETY: 三个 Vec 长度均为 8，len=4 只触及前 4 个元素（不越界）；
-        // output 与 old/new 是不同分配，不存在别名。
-        unsafe {
-            mix_buffers(old.as_ptr(), new.as_ptr(), output.as_mut_ptr(), 4, 0.5);
+        mix_interleaved_frame(&mut out, Some(&old), &new, 4, 1, &mut transition);
+        for (f, &v) in out.iter().take(4).enumerate() {
+            let factor = raised_cosine(50 + f as u32, 100);
+            let expected = old[f] * (1.0 - factor) + new[f] * factor;
+            assert!(
+                (v - expected).abs() < 1e-5,
+                "frame {f}: expected {expected}, got {v}"
+            );
+        }
+        assert_eq!(&out[4..], &[0.0; 4]);
+    }
+
+    #[test]
+    fn mix_interleaved_old_none_uses_zero() {
+        let new = [2.0f32, 4.0, 6.0, 8.0];
+        let mut out = [9.0f32; 4];
+        let mut transition = transition_at(50, 100);
+
+        // old 缺席按 0 参与：输出 = new * factor。
+        mix_interleaved_frame(&mut out, None, &new, 1, 4, &mut transition);
+        for (v, expected) in out.iter().zip([1.0f32, 2.0, 3.0, 4.0]) {
+            assert!((v - expected).abs() < 1e-4, "expected {expected}, got {v}");
         }
 
-        // 只混合前 4 帧
-        assert_eq!(output[0], 2.0);
-        assert_eq!(output[1], 2.0);
-        assert_eq!(output[2], 2.0);
-        assert_eq!(output[3], 2.0);
-        assert_eq!(output[4], 0.0); // 未混合
-    }
-
-    // ── mix_plane_buffers ───────────────────────────────────────────────────
-
-    #[test]
-    fn mix_plane_buffers_stereo() {
-        let old = vec![vec![0.0f32; 4], vec![0.0f32; 4]];
-        let new = vec![vec![2.0f32; 4], vec![4.0f32; 4]];
-        let mut output = vec![vec![0.0f32; 4], vec![0.0f32; 4]];
-
-        mix_plane_buffers(&old, &new, &mut output, 4, 0.5);
-        assert_eq!(output[0], vec![1.0, 1.0, 1.0, 1.0]);
-        assert_eq!(output[1], vec![2.0, 2.0, 2.0, 2.0]);
+        let mut out_zero = [9.0f32; 4];
+        let mut transition_zero = transition_at(0, 100);
+        mix_interleaved_frame(&mut out_zero, None, &new, 1, 4, &mut transition_zero);
+        assert_eq!(out_zero, [0.0; 4]);
     }
 
     #[test]
-    fn mix_plane_buffers_zero_factor() {
-        let old = vec![vec![5.0f32; 4]];
-        let new = vec![vec![10.0f32; 4]];
-        let mut output = vec![vec![0.0f32; 4]];
+    fn mix_interleaved_stereo_channels() {
+        // 交织布局：[L0, R0, L1, R1, ...]
+        let old = [1.0f32, 10.0, 1.0, 10.0, 1.0, 10.0, 1.0, 10.0];
+        let new = [3.0f32, 30.0, 3.0, 30.0, 3.0, 30.0, 3.0, 30.0];
+        let mut out = [0.0f32; 8];
+        let mut transition = transition_at(50, 100);
 
-        mix_plane_buffers(&old, &new, &mut output, 4, 0.0);
-        assert_eq!(output[0], vec![5.0, 5.0, 5.0, 5.0]);
+        mix_interleaved_frame(&mut out, Some(&old), &new, 4, 2, &mut transition);
+        for f in 0..4 {
+            let factor = raised_cosine(50 + f as u32, 100);
+            let expected_l = 1.0 * (1.0 - factor) + 3.0 * factor;
+            let expected_r = 10.0 * (1.0 - factor) + 30.0 * factor;
+            assert!((out[f * 2] - expected_l).abs() < 1e-5);
+            assert!((out[f * 2 + 1] - expected_r).abs() < 1e-5);
+        }
     }
 
     #[test]
-    fn mix_plane_buffers_one_factor() {
-        let old = vec![vec![5.0f32; 4]];
-        let new = vec![vec![10.0f32; 4]];
-        let mut output = vec![vec![0.0f32; 4]];
+    fn mix_interleaved_without_transition_uses_new() {
+        let old = [1.0f32, 2.0, 3.0, 4.0];
+        let new = [10.0f32, 20.0, 30.0, 40.0];
+        let mut out = [0.0f32; 4];
+        let mut transition = None;
 
-        mix_plane_buffers(&old, &new, &mut output, 4, 1.0);
-        assert_eq!(output[0], vec![10.0, 10.0, 10.0, 10.0]);
+        mix_interleaved_frame(&mut out, Some(&old), &new, 4, 1, &mut transition);
+        assert_eq!(out, new);
+    }
+
+    #[test]
+    fn mix_interleaved_advances_per_frame() {
+        let old = [0.0f32; 5];
+        let new = [1.0f32; 5];
+        let mut out = [0.0f32; 5];
+        let mut transition = transition_at(0, 4);
+
+        mix_interleaved_frame(&mut out, Some(&old), &new, 5, 1, &mut transition);
+        let expected = [0.0f32, 0.1464, 0.5, 0.8536, 1.0];
+        for f in 0..5 {
+            assert!(
+                (out[f] - expected[f]).abs() < 1e-3,
+                "frame {f}: expected {}, got {}",
+                expected[f],
+                out[f]
+            );
+        }
+        let sp = transition.as_ref().unwrap();
+        assert_eq!(sp.counter(), 5);
+        assert!(!sp.is_active());
     }
 
     // ── SmoothingProvider ───────────────────────────────────────────────────
@@ -537,33 +557,36 @@ mod tests {
     fn simulate_config_transition() {
         let frames = 100usize;
         let mut sp = SmoothingProvider::new(frames as u32);
-
-        // 旧配置输出
-        let old_output = vec![vec![1.0f32; frames], vec![1.0f32; frames]];
-        // 新配置输出
-        let new_output = vec![vec![2.0f32; frames], vec![2.0f32; frames]];
-        let mut mixed = vec![vec![0.0f32; frames], vec![0.0f32; frames]];
-
-        // 开始过渡
         sp.begin();
+        let mut transition = Some(sp);
 
-        for _ in 0..frames {
-            let factor = sp.advance().unwrap();
-            mix_plane_buffers(&old_output, &new_output, &mut mixed, frames, factor);
-        }
+        // 单声道交织缓冲：旧配置输出 1.0，新配置输出 2.0。
+        let old_output = vec![1.0f32; frames];
+        let new_output = vec![2.0f32; frames];
+        let mut mixed = vec![0.0f32; frames];
 
-        // 过渡结束后最后一帧 factor ≈ 1.0（旧→新）
-        // 但因为 advance 在 counter > length 时才返回 1.0 并停止，
-        // 最后一次有效 factor 是 counter=100 时的值
-        // 所以最终 mixed 应该接近 new_output
-        for (c, ch) in mixed.iter().enumerate() {
-            for (f, &v) in ch.iter().enumerate().take(frames) {
-                assert!(
-                    (v - 2.0).abs() < 0.01,
-                    "expected ~2.0 at [{c}][{f}], got {v}"
-                );
-            }
+        mix_interleaved_frame(
+            &mut mixed,
+            Some(&old_output),
+            &new_output,
+            frames,
+            1,
+            &mut transition,
+        );
+
+        // 逐帧推进：首帧纯旧配置，末帧 factor 接近 1.0（≈ 新配置）。
+        assert_eq!(mixed[0], 1.0);
+        for (f, &v) in mixed.iter().enumerate() {
+            assert!(
+                (1.0..=2.0).contains(&v),
+                "sample {f} outside [1.0, 2.0]: {v}"
+            );
         }
+        assert!(
+            (mixed[frames - 1] - 2.0).abs() < 0.01,
+            "last sample expected ~2.0, got {}",
+            mixed[frames - 1]
+        );
     }
 
     #[test]
