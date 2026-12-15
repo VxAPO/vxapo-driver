@@ -273,6 +273,11 @@ impl Filter for CompressorFilter {
             };
             self.gr_fast += (target_gr - self.gr_fast) * cf;
             self.gr_slow += (target_gr - self.gr_slow) * cs;
+            // 抬升封顶：负增益不越过当前允许的抬升量 `lift_db`。峰值包络在信号
+            // 到来时瞬时上升，`lift_db` 随之收缩，两极点在此瞬时钳位，避免长静音
+            // 预充电的 -24 dB 增益在攻击时间内继续放大信号而越过阈值。
+            self.gr_fast = self.gr_fast.max(-lift_db);
+            self.gr_slow = self.gr_slow.max(-lift_db);
             self.gr_db = (1.0 - w_slow) * self.gr_fast + w_slow * self.gr_slow;
 
             // 5) 增益应用 + 等比干湿混合（权重和恒为1；lift=0 时 |out| ≤ |in|）。
@@ -516,6 +521,53 @@ mod tests {
             "lift=0.5 应抬升 9dB: in {in_rms:.1} → out {out:.1}"
         );
         assert!(f.gr_db < -8.0, "gr 应为负（抬升），got {}", f.gr_db);
+    }
+
+    /// 静音 1s 后接 -16 dBFS 正弦：抬升封顶使输出全程不超过阈值线。
+    /// 长静音把 gr 预充电到 -lift_db，信号起点若只按 attack 上行会短暂越过阈值。
+    #[test]
+    fn lift_step_from_silence_stays_under_threshold() {
+        let th_lin = 10.0f32.powf(-12.0 / 20.0);
+        let mut f = CompressorFilter::new(CompressorParams {
+            threshold_db: -12.0,
+            ratio: 3.0,
+            lift: 1.0,
+            attack_ms: 10.0,
+            mix: 1.0,
+        });
+        f.initialize(48000, &names());
+        let mut silence = vec![vec![0.0f32; 48_000]; 2];
+        f.process(&mut silence, 48_000);
+        let mut tone = sine(10.0f32.powf(-16.0 / 20.0), 220.0, 4800, 48000.0);
+        f.process(&mut tone, 4800);
+        let peak = tone.iter().flatten().fold(0.0f32, |m, v| m.max(v.abs()));
+        assert!(
+            peak <= th_lin * 1.03,
+            "静音后阶跃峰值 {peak:.4} 越过阈值线 {th_lin:.4}"
+        );
+    }
+
+    /// -30 dBFS 稳态抬升后阶跃到 -16 dBFS：输出峰值不超过阈值线。
+    #[test]
+    fn lift_step_from_quiet_steady_stays_under_threshold() {
+        let th_lin = 10.0f32.powf(-12.0 / 20.0);
+        let mut f = CompressorFilter::new(CompressorParams {
+            threshold_db: -12.0,
+            ratio: 3.0,
+            lift: 1.0,
+            attack_ms: 10.0,
+            mix: 1.0,
+        });
+        f.initialize(48000, &names());
+        let mut quiet = sine(10.0f32.powf(-30.0 / 20.0), 220.0, 96_000, 48000.0);
+        f.process(&mut quiet, 96_000);
+        let mut loud = sine(10.0f32.powf(-16.0 / 20.0), 220.0, 4800, 48000.0);
+        f.process(&mut loud, 4800);
+        let peak = loud.iter().flatten().fold(0.0f32, |m, v| m.max(v.abs()));
+        assert!(
+            peak <= th_lin * 1.03,
+            "稳态阶跃峰值 {peak:.4} 越过阈值线 {th_lin:.4}"
+        );
     }
 
     #[test]
