@@ -1,4 +1,5 @@
 use super::execute::*;
+use super::helpers::{ensure_fx_properties_at, record_value_backup};
 use super::*;
 
 #[test]
@@ -139,4 +140,148 @@ fn transaction_rollback_deletes_recorded_key() {
         "回滚后新建键必须被删除"
     );
     let _ = crate::sys::registry::delete_tree(HKEY_CURRENT_USER, TEST_ROOT);
+}
+
+#[test]
+fn ensure_fx_properties_existing_key_never_records_delete_key() {
+    use windows::Win32::System::Registry::HKEY_CURRENT_USER;
+
+    // 已存在但无 version 的 FxProperties（第三方 APO 端点）：不得登记整键 DeleteKey，
+    // 且返回 key_existed=true。
+    const TEST_ROOT: &str = r"SOFTWARE\VxAPO_Test_EnsureFx";
+    let _ = crate::sys::registry::delete_tree(HKEY_CURRENT_USER, TEST_ROOT);
+    let key = RegKey::create(HKEY_CURRENT_USER, TEST_ROOT).unwrap();
+    key.write_sz("{third-party}", "keep").unwrap();
+    drop(key);
+
+    let mut tx = Transaction::new();
+    let (fx, existed) =
+        ensure_fx_properties_at(HKEY_CURRENT_USER, TEST_ROOT, &mut tx).expect("已存在键应打开成功");
+    assert!(existed, "无 version 的已存在键仍是已存在键");
+    assert!(
+        !tx.actions()
+            .iter()
+            .any(|a| matches!(a, RollbackAction::DeleteKey { .. })),
+        "已存在键不得登记整键 DeleteKey 回滚"
+    );
+    // 模拟中途失败：回滚后原键与第三方值必须仍在。
+    drop(tx);
+    let kept = RegKey::open(HKEY_CURRENT_USER, TEST_ROOT).expect("原键必须保留");
+    assert_eq!(kept.read_sz("{third-party}").as_deref(), Some("keep"));
+    drop(fx);
+    let _ = crate::sys::registry::delete_tree(HKEY_CURRENT_USER, TEST_ROOT);
+}
+
+#[test]
+fn ensure_fx_properties_missing_key_records_delete_key() {
+    use windows::Win32::System::Registry::HKEY_CURRENT_USER;
+
+    const TEST_ROOT: &str = r"SOFTWARE\VxAPO_Test_EnsureFx_New";
+    let _ = crate::sys::registry::delete_tree(HKEY_CURRENT_USER, TEST_ROOT);
+    let mut tx = Transaction::new();
+    let (_fx, existed) = ensure_fx_properties_at(HKEY_CURRENT_USER, TEST_ROOT, &mut tx)
+        .expect("不存在的键应创建成功");
+    assert!(!existed, "新建键应返回 key_existed=false");
+    assert!(
+        tx.actions()
+            .iter()
+            .any(|a| matches!(a, RollbackAction::DeleteKey { .. })),
+        "新建键必须登记 DeleteKey 回滚"
+    );
+    drop(tx);
+    assert!(
+        RegKey::open(HKEY_CURRENT_USER, TEST_ROOT).is_err(),
+        "新建键回滚后应被删除"
+    );
+}
+
+#[test]
+fn restore_value_rollback_preserves_binary_type() {
+    use windows::Win32::System::Registry::HKEY_CURRENT_USER;
+
+    // 原槽位为 REG_BINARY：回滚按原类型写回，保留 REG_BINARY。
+    const TEST_ROOT: &str = r"SOFTWARE\VxAPO_Test_RestoreBinary";
+    let _ = crate::sys::registry::delete_tree(HKEY_CURRENT_USER, TEST_ROOT);
+    let key = RegKey::create(HKEY_CURRENT_USER, TEST_ROOT).unwrap();
+    key.write_value("slot", &RegValue::Binary(vec![1, 2, 3, 4]))
+        .unwrap();
+    drop(key);
+
+    let mut tx = Transaction::new();
+    let fx = RegKey::open_for_write(HKEY_CURRENT_USER, TEST_ROOT).unwrap();
+    record_value_backup(HKEY_CURRENT_USER, &fx, TEST_ROOT, "slot", &mut tx).unwrap();
+    fx.write_sz("slot", "{vxapo}").unwrap();
+    drop(fx);
+    drop(tx);
+
+    let after = RegKey::open(HKEY_CURRENT_USER, TEST_ROOT).unwrap();
+    match after.read_value("slot").unwrap() {
+        RegValue::Binary(raw) => assert_eq!(raw, vec![1, 2, 3, 4]),
+        other => panic!("回滚后应为 REG_BINARY：{other:?}"),
+    }
+    let _ = crate::sys::registry::delete_tree(HKEY_CURRENT_USER, TEST_ROOT);
+}
+
+#[test]
+fn restore_value_rollback_deletes_originally_absent_value() {
+    use windows::Win32::System::Registry::HKEY_CURRENT_USER;
+
+    const TEST_ROOT: &str = r"SOFTWARE\VxAPO_Test_RestoreAbsent";
+    let _ = crate::sys::registry::delete_tree(HKEY_CURRENT_USER, TEST_ROOT);
+    let _ = RegKey::create(HKEY_CURRENT_USER, TEST_ROOT).unwrap();
+
+    let mut tx = Transaction::new();
+    let fx = RegKey::open_for_write(HKEY_CURRENT_USER, TEST_ROOT).unwrap();
+    record_value_backup(HKEY_CURRENT_USER, &fx, TEST_ROOT, "slot", &mut tx).unwrap();
+    fx.write_sz("slot", "{vxapo}").unwrap();
+    drop(fx);
+    drop(tx);
+
+    let after = RegKey::open(HKEY_CURRENT_USER, TEST_ROOT).unwrap();
+    assert!(
+        after.read_value("slot").is_err(),
+        "原值不存在时回滚应删除该值"
+    );
+    let _ = crate::sys::registry::delete_tree(HKEY_CURRENT_USER, TEST_ROOT);
+}
+
+#[test]
+fn open_fx_for_uninstall_missing_key_is_none() {
+    use windows::Win32::System::Registry::HKEY_CURRENT_USER;
+
+    const TEST_ROOT: &str = r"SOFTWARE\VxAPO_Test_UninstallMissing";
+    let _ = crate::sys::registry::delete_tree(HKEY_CURRENT_USER, TEST_ROOT);
+    let opened = execute::open_fx_for_uninstall(HKEY_CURRENT_USER, TEST_ROOT).unwrap();
+    assert!(opened.is_none(), "键不存在视为未安装");
+}
+
+#[test]
+fn open_fx_for_uninstall_existing_key_is_some() {
+    use windows::Win32::System::Registry::HKEY_CURRENT_USER;
+
+    const TEST_ROOT: &str = r"SOFTWARE\VxAPO_Test_UninstallExisting";
+    let _ = crate::sys::registry::delete_tree(HKEY_CURRENT_USER, TEST_ROOT);
+    let _ = RegKey::create(HKEY_CURRENT_USER, TEST_ROOT).unwrap();
+    let opened = execute::open_fx_for_uninstall(HKEY_CURRENT_USER, TEST_ROOT).unwrap();
+    assert!(opened.is_some(), "已存在键应返回可写句柄");
+    let _ = crate::sys::registry::delete_tree(HKEY_CURRENT_USER, TEST_ROOT);
+}
+
+#[test]
+fn restore_sysfx_slot_change_targets_endpoint_key() {
+    // 槽位备份条目（value_name 为 ,5/,6 且 key_path 为空）应被映射到端点 FxProperties 键。
+    let endpoint = r"SYSTEM\CurrentControlSet\Enum\MMDevices\Audio\Render\{guid}\FxProperties";
+    let mut changes = vec![sysfx::SysFxChange {
+        key_path: String::new(),
+        value_name: sysfx::FX_SLOT_SFX_VALUE_NAME.to_string(),
+        original: Some(guid_to_string(&CLSID_VXAPO_PRE_MIX)),
+        target: None,
+    }];
+    let fx_path = endpoint.to_string();
+    for change in &mut changes {
+        if change.key_path.is_empty() {
+            change.key_path = fx_path.clone();
+        }
+    }
+    assert_eq!(changes[0].key_path, endpoint);
 }

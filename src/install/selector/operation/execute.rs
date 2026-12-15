@@ -14,12 +14,12 @@ pub(super) enum RollbackAction {
         root: windows::Win32::System::Registry::HKEY,
         path: String,
     },
-    /// 恢复指定值（原名 + 备份 GUID 字符串，槽位必须写 REG_SZ，
-    /// 见 `write_apo_slot` 的 REG_SZ 实证说明）。
+    /// 恢复指定值；`backup` 为原始值与类型，None 表示该值此前不存在（回滚时删除）。
     RestoreValue {
+        root: windows::Win32::System::Registry::HKEY,
         key_path: String,
         name: String,
-        backup: String,
+        backup: Option<RegValue>,
     },
 }
 
@@ -44,6 +44,12 @@ impl Transaction {
     pub(super) fn commit(&mut self) {
         self.committed = true;
     }
+
+    /// 已记录的回滚动作（测试用）。
+    #[cfg(test)]
+    pub(super) fn actions(&self) -> &[RollbackAction] {
+        &self.actions
+    }
 }
 
 impl Drop for Transaction {
@@ -59,12 +65,45 @@ impl Drop for Transaction {
                     let _ = crate::sys::registry::delete_tree(*root, path);
                 }
                 RollbackAction::RestoreValue {
+                    root,
                     key_path,
                     name,
                     backup,
                 } => {
-                    if let Ok(key) = RegKey::create(HKEY_LOCAL_MACHINE, key_path) {
-                        let _ = key.write_sz(name, backup);
+                    // 已存在的键用 open_for_write（KEY_SET_VALUE|KEY_QUERY_VALUE）：
+                    // MMDevices 端点键 ACL 拒绝 KEY_ALL_ACCESS。键不存在时才 create。
+                    let key = match RegKey::open_for_write(*root, key_path) {
+                        Ok(k) => k,
+                        Err(e) => match RegKey::open_if_exists(*root, key_path) {
+                            Ok(None) => match RegKey::create(*root, key_path) {
+                                Ok(k) => k,
+                                Err(ce) => {
+                                    log::warn!(
+                                        "rollback: 创建键 {key_path} 失败，跳过恢复 {name}：{ce}"
+                                    );
+                                    continue;
+                                }
+                            },
+                            Ok(Some(_)) => {
+                                log::warn!(
+                                    "rollback: 打开键 {key_path} 写失败（权限不足），跳过恢复 {name}：{e}"
+                                );
+                                continue;
+                            }
+                            Err(pe) => {
+                                log::warn!(
+                                    "rollback: 探测键 {key_path} 失败，跳过恢复 {name}：{pe}"
+                                );
+                                continue;
+                            }
+                        },
+                    };
+                    let result = match backup {
+                        Some(value) => key.write_value(name, value),
+                        None => key.delete_value(name),
+                    };
+                    if let Err(e) = result {
+                        log::warn!("rollback: 恢复值 {key_path}\\{name} 失败：{e}");
                     }
                 }
             }
@@ -105,11 +144,11 @@ pub fn write_install_config(
 
     // ── Step 2: 确保 FxProperties 存在（已存在用 open_for_write 最小写权限）──
 
-    let (fx_key, fx_is_new) = ensure_fx_properties(&fx_path, &mut tx)?;
+    let (fx_key, key_existed) = ensure_fx_properties(&fx_path, &mut tx)?;
 
     // ── Step 3: 备份原始 GUID ─────────────────────────────────────────────
 
-    if !fx_is_new {
+    if key_existed {
         // .reg 备份（best-effort，经 sys::registry::save_to_file 导出）。
         match backup_fx_properties_safe(device_name, connection_name, &endpoint_path) {
             Ok(path) => {
@@ -123,7 +162,15 @@ pub fn write_install_config(
                 let _ = e;
             }
         }
-        record_slot_backups(&fx_key, config.install_mode, &fx_path, &mut tx);
+        record_slot_backups(&fx_key, config.install_mode, &fx_path, &mut tx)?;
+        // 已存在的键永不登记整键 DeleteKey：本流程会改写/删除的值逐个登记原值回滚。
+        record_fx_value_backups(
+            HKEY_LOCAL_MACHINE,
+            &fx_key,
+            &fx_path,
+            config.install_mode,
+            &mut tx,
+        )?;
     }
 
     // ── 读取当前槽位（用于原始 APO 保留） ────────────────────────────────
@@ -260,6 +307,23 @@ pub fn install_endpoint(
 // uninstall_endpoint
 // ══════════════════════════════════════════════════════════════════════════════
 
+/// 以写权限打开 FxProperties：`Ok(None)` 表示键不存在（未安装，调用方直接返回
+/// 成功）；`Err` 表示键存在但无写权限（权限不足或键 ACL 异常）。
+pub(super) fn open_fx_for_uninstall(
+    root: windows::Win32::System::Registry::HKEY,
+    fx_path: &str,
+) -> Result<Option<RegKey>> {
+    match RegKey::open_for_write(root, fx_path) {
+        Ok(k) => Ok(Some(k)),
+        Err(e) => match RegKey::open_if_exists(root, fx_path)? {
+            None => Ok(None),
+            Some(_) => Err(VxApoError::internal(format!(
+                "卸载失败：无法打开 {fx_path} 写入（权限不足或键 ACL 异常）：{e}"
+            ))),
+        },
+    }
+}
+
 /// 从指定音频端点卸载 VxAPO。
 ///
 /// # 卸载语义（明确）
@@ -288,12 +352,9 @@ pub fn uninstall_endpoint(device_guid: &str) -> Result<()> {
 
     // open_for_write（KEY_SET_VALUE）：删除值需写权限；SAM_ALL 超权限（含
     // CreateSubKey 位）在 MMDevices 端点键上会被拒（0x80070005）。
-    let fx_key = match RegKey::open_for_write(HKEY_LOCAL_MACHINE, &fx_path) {
-        Ok(k) => k,
-        Err(_) => {
-            // FxProperties 不存在 → 无安装，直接返回成功。
-            return Ok(());
-        }
+    let Some(fx_key) = open_fx_for_uninstall(HKEY_LOCAL_MACHINE, &fx_path)? else {
+        // FxProperties 不存在 → 无安装，直接返回成功。
+        return Ok(());
     };
 
     // 全流程前置：确认已安装后才停音频服务。停服**不是删值的前提**（写/删
@@ -363,6 +424,14 @@ pub fn uninstall_endpoint(device_guid: &str) -> Result<()> {
     })?;
 
     // ── 删除子 APO 配置（旧遗留值，best-effort） ─────────────────────────
+
+    // 卸载按安装模式删除对应 PID 的 ProcessingModes 值（{d3993a3f-...},5/6/7）。
+    // 安装只为实际槽位写这些值：LfxGfx 不写；SfxMfx 写 5/6；SfxEfx 写 5/7。
+    // 槽位值已被删除，残留的 ProcessingModes 会指向不存在的 APO 槽位。
+    for pid in [5u32, 6, 7] {
+        let name = format!("{{d3993a3f-99c2-4402-b5ec-a92a0367664b}},{pid}");
+        let _ = fx_key.delete_value(&name);
+    }
 
     for name in &["childGuid", "allowSilentBuffer", "autoAdjust", "version"] {
         let _ = fx_key.delete_value(name);

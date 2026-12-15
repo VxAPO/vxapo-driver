@@ -53,14 +53,14 @@ pub(super) fn take_over_sysfx(
     }
 
     for change in &changes {
-        if let Some(original) = &change.original {
-            tx.record(RollbackAction::RestoreValue {
-                key_path: change.key_path.clone(),
-                name: change.value_name.clone(),
-                backup: original.clone(),
-            });
-        }
+        // 原值可能是 None（该值此前不存在）：回滚用 None 表示删除。
         let key = RegKey::open_for_write(HKEY_LOCAL_MACHINE, &change.key_path)?;
+        tx.record(RollbackAction::RestoreValue {
+            root: HKEY_LOCAL_MACHINE,
+            key_path: change.key_path.clone(),
+            name: change.value_name.clone(),
+            backup: change.original.as_ref().map(|s| RegValue::Sz(s.clone())),
+        });
         match &change.target {
             Some(target) => key.write_sz(&change.value_name, target)?,
             None => key.delete_value(&change.value_name)?,

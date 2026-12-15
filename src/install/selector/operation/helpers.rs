@@ -7,56 +7,137 @@ use super::*;
 
 /// 确保 FxProperties 子键存在。
 ///
-/// 返回 `(key, is_new)`。
+/// 返回 `(key, key_existed)`：`key_existed = true` 表示键在本次安装前已存在，
+/// 此时绝不登记整键 `DeleteKey` 回滚（只回滚本流程写入或删除的值），调用方据此
+/// 决定是否做 .reg 备份与槽位备份。
 ///
-/// **只读句柄语义**：已存在的键若用 `RegKey::open`（SAM_READ）打开，后续
-/// `write_child_apo_config` / `write_apo_slot` / `delete_value` 全部拒绝访问
-/// （0x80070005），即使进程是管理员。已存在时必须重新以 SAM_ALL 打开。
-/// （`RegKey::create`），is_new 判定仍是读 `version` 值。
+/// 已存在的键以 KEY_SET_VALUE|KEY_QUERY_VALUE 最小写权限打开：MMDevices 端点键
+/// ACL 只授予管理员 SetValue,ReadKey，请求含 CreateSubKey 的 KEY_ALL_ACCESS
+/// 会被拒绝 0x80070005。
 pub(super) fn ensure_fx_properties(fx_path: &str, tx: &mut Transaction) -> Result<(RegKey, bool)> {
-    // 已存在：读 version 判定 is_new，然后以 KEY_SET_VALUE 最小写权限打开。
-    // （Windows 对 MMDevices 端点键只授予管理员 SetValue,ReadKey，请求
-    //   KEY_ALL_ACCESS（含 CreateSubKey 位）会被拒绝 0x80070005。）
-    if RegKey::open(HKEY_LOCAL_MACHINE, fx_path).is_ok() {
-        let is_new = match RegKey::open(HKEY_LOCAL_MACHINE, fx_path) {
-            Ok(k) => !k.value_exists("version").unwrap_or(false),
-            Err(_) => true,
-        };
-        let key = RegKey::open_for_write(HKEY_LOCAL_MACHINE, fx_path)?;
-        if is_new {
-            tx.record(RollbackAction::DeleteKey {
-                root: HKEY_LOCAL_MACHINE,
-                path: fx_path.to_string(),
-            });
-        }
-        return Ok((key, is_new));
-    }
-
-    // 不存在 → 创建（SAM_ALL）。
-    let key = RegKey::create(HKEY_LOCAL_MACHINE, fx_path)?;
-    tx.record(RollbackAction::DeleteKey {
-        root: HKEY_LOCAL_MACHINE,
-        path: fx_path.to_string(),
-    });
-    Ok((key, true))
+    ensure_fx_properties_at(HKEY_LOCAL_MACHINE, fx_path, tx)
 }
 
-/// 记录槽位值到事务（用于安装失败回滚）。
+/// 带根键的 [`ensure_fx_properties`]（测试用 HKCU 键）。
+pub(super) fn ensure_fx_properties_at(
+    root: windows::Win32::System::Registry::HKEY,
+    fx_path: &str,
+    tx: &mut Transaction,
+) -> Result<(RegKey, bool)> {
+    match RegKey::open_if_exists(root, fx_path)? {
+        Some(_) => {
+            let key = RegKey::open_for_write(root, fx_path)?;
+            Ok((key, true))
+        }
+        None => {
+            let key = RegKey::create(root, fx_path)?;
+            tx.record(RollbackAction::DeleteKey {
+                root,
+                path: fx_path.to_string(),
+            });
+            Ok((key, false))
+        }
+    }
+}
+
+/// 读取值用于回滚备份：值不存在返回 `Ok(None)`，访问失败返回 `Err`。
+fn read_backup_value(key: &RegKey, name: &str) -> Result<Option<RegValue>> {
+    match key.read_value(name) {
+        Ok(v) => Ok(Some(v)),
+        Err(e) if crate::sys::registry::is_not_found_error(&e) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// 在写入/删除某个 FxProperties 值前登记回滚：原值存在则恢复原值与类型，
+/// 不存在则回滚时删除该值。
+pub(super) fn record_value_backup(
+    root: windows::Win32::System::Registry::HKEY,
+    key: &RegKey,
+    key_path: &str,
+    name: &str,
+    tx: &mut Transaction,
+) -> Result<()> {
+    let backup = read_backup_value(key, name)?;
+    tx.record(RollbackAction::RestoreValue {
+        root,
+        key_path: key_path.to_string(),
+        name: name.to_string(),
+        backup,
+    });
+    Ok(())
+}
+
+/// 记录槽位值到事务（用于安装失败回滚）：保留原值与类型，原值不存在时回滚删除。
+pub(super) fn record_slot_backups_at(
+    root: windows::Win32::System::Registry::HKEY,
+    fx_key: &RegKey,
+    mode: InstallMode,
+    fx_path: &str,
+    tx: &mut Transaction,
+) -> Result<()> {
+    for slot in [mode.premix_slot(), mode.postmix_slot()] {
+        record_value_backup(root, fx_key, fx_path, &slot.value_name(), tx)?;
+    }
+    Ok(())
+}
+
+/// 记录槽位值到事务（HKLM 端点键）。
 pub(super) fn record_slot_backups(
     fx_key: &RegKey,
     mode: InstallMode,
     fx_path: &str,
     tx: &mut Transaction,
-) {
-    for slot in [mode.premix_slot(), mode.postmix_slot()] {
-        if let SlotValue::Guid(g) = read_slot_value(fx_key, slot) {
-            tx.record(RollbackAction::RestoreValue {
-                key_path: fx_path.to_string(),
-                name: slot.value_name(),
-                backup: guid_to_string(&g),
-            });
+) -> Result<()> {
+    record_slot_backups_at(HKEY_LOCAL_MACHINE, fx_key, mode, fx_path, tx)
+}
+
+/// 记录安装流程会改写/删除的 FxProperties 值到事务（已存在键的回滚用）。
+///
+/// 覆盖：槽位（当前模式两个 + 其它模式将被删除的）、ProcessingModes（按模式
+/// 实际写入的 PID）、控制值（allowSilentBuffer/autoAdjust/version）与
+/// DisableEnhancements / PKEY_AudioEndpoint_Disable_SysFx。
+pub(super) fn record_fx_value_backups(
+    root: windows::Win32::System::Registry::HKEY,
+    fx_key: &RegKey,
+    fx_path: &str,
+    mode: InstallMode,
+    tx: &mut Transaction,
+) -> Result<()> {
+    let mut names: Vec<String> = Vec::new();
+    let pre = mode.premix_slot();
+    let post = mode.postmix_slot();
+    for slot in ApoSlot::ALL {
+        if slot == pre || slot == post {
+            continue;
+        }
+        let keep = match mode {
+            InstallMode::SfxMfx => slot == ApoSlot::Efx,
+            InstallMode::SfxEfx => slot == ApoSlot::Mfx,
+            InstallMode::LfxGfx => false,
+        };
+        if !keep {
+            names.push(slot.value_name());
         }
     }
+    names.push(pre.value_name());
+    names.push(post.value_name());
+    for pid in [5u32, 6, 7] {
+        names.push(format!("{{d3993a3f-99c2-4402-b5ec-a92a0367664b}},{pid}"));
+    }
+    for name in [
+        "allowSilentBuffer",
+        "autoAdjust",
+        "version",
+        "DisableEnhancements",
+        "{1da5d803-d492-4edd-8c23-e0c0ffee7f0e},5",
+    ] {
+        names.push(name.to_string());
+    }
+    for name in &names {
+        record_value_backup(root, fx_key, fx_path, name, tx)?;
+    }
+    Ok(())
 }
 
 /// 读取原始 APO GUID（用于子 APO 保留）。
