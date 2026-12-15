@@ -39,6 +39,137 @@ fn rt_panic_fallback_silences_output() {
     assert_eq!(apo.process_stats.error_count.load(Ordering::Relaxed), 1);
 }
 
+/// RT 路径的待处理重载只置位事件，不进入 `hot_reload_impl`：
+/// 过渡已结束且 pending=true 时，`apo_process_inner` 不 panic（debug 下
+/// `rt_require_non_rt!` 会拦在 RT 线程调用），事件被置位且 pending 保留。
+#[test]
+fn rt_pending_reload_signals_event_instead_of_reloading_inline() {
+    use crate::pipeline::dsp::transition::SmoothingProvider;
+    use crate::pipeline::realtime::contract::RtGuard;
+    use windows::Win32::Foundation::WAIT_OBJECT_0;
+    use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+
+    let apo = ApoObject::new(CLSID_VXAPO_PRE_MIX);
+    {
+        let mut inner = apo.mutex.lock().unwrap();
+        inner.pipeline_context.sample_rate = 48_000;
+        inner.pipeline_context.input_channels = 1;
+        inner.pipeline_context.output_channels = 1;
+        inner.pipeline_context.max_frame_count = 4;
+        inner.temp_buffers = vec![vec![0.0f32; 4]; 1];
+        inner.temp_buffer_old = vec![0.0f32; 4];
+        inner.temp_buffer_new = vec![0.0f32; 4];
+        inner.pending_reload = true;
+        // 过渡已到终点（length 0）：本帧走完成分支。
+        let mut sm = SmoothingProvider::new(0);
+        sm.begin();
+        inner.transition = Some(sm);
+    }
+    // SAFETY: CreateEventW 无安全属性、无名字，句柄由本用例持有并关闭。
+    let event = unsafe { CreateEventW(None, false, false, None).unwrap() };
+    apo.reload_event
+        .store(event.0 as usize, std::sync::atomic::Ordering::Release);
+
+    let mut input_buf = vec![1.0f32; 4];
+    let mut output_buf = vec![0.0f32; 4];
+    let input_prop = APO_CONNECTION_PROPERTY {
+        pBuffer: input_buf.as_mut_ptr() as usize,
+        u32ValidFrameCount: 4,
+        u32BufferFlags: BUFFER_VALID,
+        u32Signature: 0,
+    };
+    let mut output_prop = APO_CONNECTION_PROPERTY {
+        pBuffer: output_buf.as_mut_ptr() as usize,
+        u32ValidFrameCount: 4,
+        u32BufferFlags: BUFFER_VALID,
+        u32Signature: 0,
+    };
+    let input_ptr: *const APO_CONNECTION_PROPERTY = &input_prop;
+    let inputs: *const *const APO_CONNECTION_PROPERTY = &input_ptr;
+    let mut output_ptr: *mut APO_CONNECTION_PROPERTY = &mut output_prop;
+    let outputs: *mut *mut APO_CONNECTION_PROPERTY = &mut output_ptr;
+
+    let _rt = RtGuard::new();
+    apo.apo_process_inner(1, inputs, 1, outputs);
+    // 事件被置位（auto-reset）。
+    // SAFETY: event 由本用例创建且有效；0ms 超时只查询状态。
+    let state = unsafe { WaitForSingleObject(event, 0) };
+    assert_eq!(state, WAIT_OBJECT_0, "RT 侧应通过事件唤醒 watcher 重载");
+    let inner = apo.mutex.lock().unwrap();
+    assert!(
+        inner.pending_reload,
+        "重载尚未由 watcher 完成，pending 应保留"
+    );
+    drop(inner);
+    apo.reload_event
+        .store(0, std::sync::atomic::Ordering::Release);
+    // SAFETY: event 由本用例唯一持有，关闭一次。
+    let _ = unsafe { windows::Win32::Foundation::CloseHandle(event) };
+    let _ = &mut input_buf;
+    let _ = &mut output_buf;
+}
+
+/// RT 路径过渡缺失（pending 残留但 transition 为空）同样只唤醒 watcher，
+/// 不进入 `hot_reload_impl`。
+#[test]
+fn rt_pending_reload_without_transition_signals_event() {
+    use crate::pipeline::realtime::contract::RtGuard;
+    use windows::Win32::Foundation::WAIT_OBJECT_0;
+    use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+
+    let apo = ApoObject::new(CLSID_VXAPO_PRE_MIX);
+    {
+        let mut inner = apo.mutex.lock().unwrap();
+        inner.pipeline_context.sample_rate = 48_000;
+        inner.pipeline_context.input_channels = 1;
+        inner.pipeline_context.output_channels = 1;
+        inner.pipeline_context.max_frame_count = 4;
+        inner.temp_buffers = vec![vec![0.0f32; 4]; 1];
+        inner.temp_buffer_old = vec![0.0f32; 4];
+        inner.temp_buffer_new = vec![0.0f32; 4];
+        inner.pending_reload = true;
+        inner.transition = None;
+    }
+    // SAFETY: CreateEventW 无安全属性、无名字，句柄由本用例持有并关闭。
+    let event = unsafe { CreateEventW(None, false, false, None).unwrap() };
+    apo.reload_event
+        .store(event.0 as usize, std::sync::atomic::Ordering::Release);
+
+    let mut input_buf = vec![1.0f32; 4];
+    let mut output_buf = vec![0.0f32; 4];
+    let input_prop = APO_CONNECTION_PROPERTY {
+        pBuffer: input_buf.as_mut_ptr() as usize,
+        u32ValidFrameCount: 4,
+        u32BufferFlags: BUFFER_VALID,
+        u32Signature: 0,
+    };
+    let mut output_prop = APO_CONNECTION_PROPERTY {
+        pBuffer: output_buf.as_mut_ptr() as usize,
+        u32ValidFrameCount: 4,
+        u32BufferFlags: BUFFER_VALID,
+        u32Signature: 0,
+    };
+    let input_ptr: *const APO_CONNECTION_PROPERTY = &input_prop;
+    let inputs: *const *const APO_CONNECTION_PROPERTY = &input_ptr;
+    let mut output_ptr: *mut APO_CONNECTION_PROPERTY = &mut output_prop;
+    let outputs: *mut *mut APO_CONNECTION_PROPERTY = &mut output_ptr;
+
+    let _rt = RtGuard::new();
+    apo.apo_process_inner(1, inputs, 1, outputs);
+    // SAFETY: event 由本用例创建且有效；0ms 超时只查询状态。
+    let state = unsafe { WaitForSingleObject(event, 0) };
+    assert_eq!(state, WAIT_OBJECT_0, "RT 侧应通过事件唤醒 watcher 重载");
+    let inner = apo.mutex.lock().unwrap();
+    assert!(inner.pending_reload);
+    drop(inner);
+    apo.reload_event
+        .store(0, std::sync::atomic::Ordering::Release);
+    // SAFETY: event 由本用例唯一持有，关闭一次。
+    let _ = unsafe { windows::Win32::Foundation::CloseHandle(event) };
+    let _ = &mut input_buf;
+    let _ = &mut output_buf;
+}
+
 /// 测试：CalcInputFrames / CalcOutputFrames panic 时返回保守值（不 panic、不越界）。
 ///
 /// `_Impl` 由 `#[implement]` 宏生成（无法直接构造），此处验证等价逻辑：

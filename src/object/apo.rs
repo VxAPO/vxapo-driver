@@ -14,13 +14,13 @@ pub mod rtdump;
 pub mod state;
 pub mod test_pipe;
 
-use std::sync::atomic::AtomicU32;
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use windows::core::Result;
 
 use crate::object::apo::child::ChildApo;
-use crate::object::apo::config::{DEFAULT_CONFIG_PATH, WatcherState, hot_reload_impl};
+use crate::object::apo::config::{DEFAULT_CONFIG_PATH, WatcherState};
 use crate::object::apo::inner::ApoObjectInner;
 use crate::object::apo::state::StateCell;
 use crate::object::ref_count;
@@ -57,6 +57,9 @@ pub struct ApoObject {
     /// watcher 运行时状态（外部驱动模型）：Lock 末尾启动 / Unlock 停止。
     /// Arc<Mutex>：&self 可写（#[implement] 无 &mut Foo）；spawn 时 clone 后传入线程。
     watcher_state: Arc<Mutex<WatcherState>>,
+    /// 重载请求事件句柄的原子镜像（RT 侧只读 + SetEvent，避免取锁）。
+    /// 0 表示 watcher 未运行；非 0 为 `HANDLE` 指针值。
+    reload_event: AtomicUsize,
     /// 子 APO：Initialize 创建，失败降级 None。
     /// Arc<Mutex>：&self 可写 + 控制线程（Initialize/Lock/Unlock）持有；
     /// RT 路径 APOProcess 锁 inner 前短锁读取（引擎保证不重叠，无实际阻塞）。
@@ -76,19 +79,25 @@ impl ApoObject {
             process_stats: ProcessStatistics::new(),
             config_path: Arc::new(Mutex::new(DEFAULT_CONFIG_PATH.to_owned())),
             watcher_state: Arc::new(Mutex::new(WatcherState::default())),
+            reload_event: AtomicUsize::new(0),
             child_apo: Arc::new(Mutex::new(None)),
         }
     }
 
-    /// 配置热重载（watcher 回调）。委托模块级 `hot_reload_impl`（共享 Arc 字段）。
-    pub fn hot_reload(&self) {
-        hot_reload_impl(
-            &self.config_path,
-            &self.mutex,
-            self.clsid,
-            // 仅诊断日志用（不 deref）：用 mutex Arc 的稳定堆地址，避免 &ApoObject 生命周期耦合。
-            Arc::as_ptr(&self.mutex) as usize,
-        );
+    /// 请求 watcher 线程补做一次待处理重载（RT 侧调用）。
+    ///
+    /// 只做原子读 + `SetEvent`：零分配、零锁、零 I/O，满足 RT 契约。
+    pub(crate) fn signal_reload(&self) {
+        let raw = self.reload_event.load(Ordering::Acquire);
+        if raw != 0 {
+            // SAFETY: reload_event 在 watcher 运行期间有效；stop_watcher 在 join
+            // watcher 线程之后才清零并关闭句柄，RT 路径只在 Locked 状态进入，与 Unlock 串行。
+            let _ = unsafe {
+                windows::Win32::System::Threading::SetEvent(windows::Win32::Foundation::HANDLE(
+                    raw as *mut core::ffi::c_void,
+                ))
+            };
+        }
     }
 }
 

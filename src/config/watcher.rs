@@ -29,6 +29,15 @@ use windows::Win32::System::Threading::WaitForSingleObject;
 #[cfg(test)]
 use windows::Win32::System::Threading::SetEvent;
 
+/// 等待结果：目录发生变更，或 shutdown 事件置位（含句柄失效/等待失败）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WatchEvent {
+    /// 目录变更（去重窗口已过，通知句柄已重置）。
+    DirectoryChanged,
+    /// shutdown 事件置位或句柄失效，调用方应退出循环。
+    Shutdown,
+}
+
 /// 去重窗口：编辑器「写临时文件 + rename」的多次通知在此窗口内合并。
 const DEDUP_WINDOW_MS: u32 = 10;
 
@@ -52,6 +61,8 @@ pub struct ConfigWatcher {
     shutdown_event: HANDLE,
     /// 目录变更通知句柄（FindFirstChangeNotificationW）。
     notify_handle: HANDLE,
+    /// 重载请求事件（auto-reset；RT 侧在过渡结束帧置位，watcher 醒来补做重载）。
+    reload_event: HANDLE,
 }
 
 impl ConfigWatcher {
@@ -64,7 +75,7 @@ impl ConfigWatcher {
     /// 若 `FindFirstChangeNotificationW` 失败（目录不存在等），`notify_handle`
     /// 为无效句柄，`wait_and_handle` 立即返回 `false`（等效不监控）。
     /// 调用方（apo.rs `start_watcher`）可预检目录存在以降级日志。
-    pub fn new(watch_dir: PathBuf, shutdown_event: HANDLE) -> Self {
+    pub fn new(watch_dir: PathBuf, shutdown_event: HANDLE, reload_event: HANDLE) -> Self {
         // Safety: watch_dir 为所有权 PathBuf 转 HSTRING 借用（存活至调用返回）；
         // bWatchSubtree=true（含子目录）、FILE_NAME|LAST_WRITE 过滤。
         let notify_handle = unsafe {
@@ -82,6 +93,7 @@ impl ConfigWatcher {
             watch_dir,
             shutdown_event,
             notify_handle,
+            reload_event,
         }
     }
 
@@ -102,42 +114,72 @@ impl ConfigWatcher {
     ///   3. 目录变更 → `WaitForMultipleObjects([notify_handle], false, 10ms)` 去重
     ///      （合并编辑器「写临时文件 + rename」的多次通知， 对齐 EAPO）→
     ///      `FindNextChangeNotification` 重置通知句柄 → 返回 true
+    #[cfg(test)]
     pub fn wait_and_handle(&mut self) -> bool {
+        self.wait_event() == WatchEvent::DirectoryChanged
+    }
+
+    /// 等待重载请求事件或 shutdown，最多 `timeout_ms` 毫秒。
+    ///
+    /// 返回 `Shutdown` 表示 shutdown 置位或句柄失效；`DirectoryChanged` 表示
+    /// 重载事件已置位或超时（调用方按待处理状态决定是否重试）。
+    pub fn wait_event_with_timeout(&mut self, timeout_ms: u32) -> WatchEvent {
+        let handles = [self.shutdown_event, self.reload_event];
+        // Safety: shutdown_event 与 reload_event 由调用方保证有效；bWaitAll=false。
+        let wait = unsafe { WaitForMultipleObjects(&handles, false, timeout_ms) };
+        if wait.0 == WAIT_OBJECT_0.0 {
+            return WatchEvent::Shutdown;
+        }
+        WatchEvent::DirectoryChanged
+    }
+
+    /// 等待下一个事件：目录变更、重载请求或 shutdown。
+    ///
+    /// 目录变更在 10ms 去重窗口后返回 `DirectoryChanged`；RT 侧置位
+    /// `reload_event` 时返回 `DirectoryChanged`（由调用方在锁内判断是否补做
+    /// 待处理重载）；shutdown 置位或句柄失效返回 `Shutdown`。
+    pub fn wait_event(&mut self) -> WatchEvent {
         if self.notify_handle.is_invalid() {
             // 句柄无效（new 时 FindFirst 失败）→ 等效不监控。
-            return false;
+            return WatchEvent::Shutdown;
         }
 
-        let handles = [self.shutdown_event, self.notify_handle];
-        // Safety: 两个 HANDLE 均有效（shutdown_event 由调用方保证，notify 已检）；
-        // bWaitAll=false 任一触发即返回。
+        // 句柄顺序：[shutdown, notify, reload]。
+        let handles = [self.shutdown_event, self.notify_handle, self.reload_event];
+        // Safety: 三个 HANDLE 均有效（shutdown_event 与 reload_event 由调用方保证，
+        // notify 已检）；bWaitAll=false 任一触发即返回。
         let wait = unsafe { WaitForMultipleObjects(&handles, false, u32::MAX) };
 
         // WAIT_OBJECT_0 = shutdown_event 触发 → 退出。
         if wait.0 == WAIT_OBJECT_0.0 {
-            return false;
+            return WatchEvent::Shutdown;
         }
         // WAIT_OBJECT_0 + 1 = notify_handle 触发 → 目录变更。
         if wait.0 == WAIT_OBJECT_0.0 + 1 {
             // 先重置通知句柄，再进入去重窗口：后续事件落在窗口内时由下方等待
             // 消费并再次重置，合并为一次返回。
             if !self.reset_notify() {
-                return false;
+                return WatchEvent::Shutdown;
             }
-            // 去重窗口 10ms：等待同一次保存产生的后续目录事件。
-            // Safety: 两个句柄均有效；bWaitAll=false，10ms 短超时。
+            // 去重窗口 10ms：等待同一次保存产生的后续目录事件；重载请求或 shutdown
+            // 落在窗口内时立即返回对应事件。
+            // Safety: 三个句柄均有效；bWaitAll=false，10ms 短超时。
             let follow = unsafe { WaitForMultipleObjects(&handles, false, DEDUP_WINDOW_MS) };
             if follow.0 == WAIT_OBJECT_0.0 {
-                return false;
+                return WatchEvent::Shutdown;
             }
             if follow.0 == WAIT_OBJECT_0.0 + 1 && !self.reset_notify() {
-                return false;
+                return WatchEvent::Shutdown;
             }
-            return true;
+            return WatchEvent::DirectoryChanged;
+        }
+        // WAIT_OBJECT_0 + 2 = reload_event 触发 → 补做待处理重载。
+        if wait.0 == WAIT_OBJECT_0.0 + 2 {
+            return WatchEvent::DirectoryChanged;
         }
 
         // WAIT_TIMEOUT/WAIT_FAILED：不应发生（首等待无限），保守退出。
-        false
+        WatchEvent::Shutdown
     }
 
     /// 重置通知句柄（FindNextChangeNotification），失败时尝试重建。
@@ -223,7 +265,7 @@ mod tests {
         let dir = std::env::temp_dir().join("vxapo_nonexistent_dir_for_test");
         let _ = std::fs::remove_dir_all(&dir);
         let shutdown = HANDLE(std::ptr::null_mut());
-        let mut watcher = ConfigWatcher::new(dir, shutdown);
+        let mut watcher = ConfigWatcher::new(dir, shutdown, HANDLE(std::ptr::null_mut()));
         assert!(watcher.notify_handle().is_invalid());
         assert!(!watcher.wait_and_handle());
         // shutdown 幂等（句柄已无效）。
@@ -240,7 +282,9 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         // SAFETY: CreateEventW 无安全属性、无名字，返回句柄由本用例持有并显式关闭。
         let shutdown = unsafe { CreateEventW(None, true, false, None).unwrap() };
-        let mut watcher = ConfigWatcher::new(dir.clone(), shutdown);
+        // SAFETY: CreateEventW 无安全属性、无名字，返回句柄由本用例持有并显式关闭。
+        let reload = unsafe { CreateEventW(None, false, false, None).unwrap() };
+        let mut watcher = ConfigWatcher::new(dir.clone(), shutdown, reload);
         // 先写一次触发 notify，再写一次落在去重窗口内。
         std::fs::write(dir.join("config.toml"), "version = 1\n").unwrap();
         let first = watcher.wait_and_handle();
@@ -260,6 +304,8 @@ mod tests {
         watcher.shutdown();
         // SAFETY: shutdown 由本用例创建且唯一持有，关闭一次。
         let _ = unsafe { windows::Win32::Foundation::CloseHandle(shutdown) };
+        // SAFETY: reload 由本用例创建且唯一持有，关闭一次。
+        let _ = unsafe { windows::Win32::Foundation::CloseHandle(reload) };
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -269,7 +315,7 @@ mod tests {
         let dir = std::env::temp_dir().join("vxapo_watcher_test2");
         std::fs::create_dir_all(&dir).unwrap();
         let shutdown = HANDLE(std::ptr::null_mut());
-        let mut watcher = ConfigWatcher::new(dir.clone(), shutdown);
+        let mut watcher = ConfigWatcher::new(dir.clone(), shutdown, HANDLE(std::ptr::null_mut()));
         // 空 shutdown + 可能有效的 notify → WaitForMultipleObjects 返回 WAIT_FAILED → false。
         // 不阻塞（句柄参数含 null 时 Win32 立即返回失败）。
         let _ = watcher.wait_and_handle();

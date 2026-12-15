@@ -778,10 +778,11 @@ impl ApoObject {
                 inner_ref.temp_buffers = tbufs;
                 inner_ref.temp_buffer_old = tbuf_old;
                 inner_ref.temp_buffer_new = tbuf_new;
-                if pending && !inner_ref.reloading {
-                    inner_ref.pending_reload = false;
-                    drop(inner);
-                    self.hot_reload();
+                // RT 路径只保留 pending 并唤醒 watcher 线程：解析/分配/取锁都在
+                // watcher 线程完成，实时线程不做 I/O。
+                if pending {
+                    inner_ref.pending_reload = true;
+                    self.signal_reload();
                 }
                 return;
             }
@@ -904,16 +905,11 @@ impl ApoObject {
                 inner_ref.temp_buffers = tbufs;
                 inner_ref.temp_buffer_old = tbuf_old;
                 inner_ref.temp_buffer_new = tbuf_new;
-                // 修正（风险①）：过渡完成帧如需重载，**不**在此置 `reloading=true`，
-                // `reloading` 表示"正在解析中"（hot_reload 自己会置位），若先置 true 再调
-                // hot_reload，短锁检查 `reloading==true` 会直接返回 → 延迟重载被自己拦截。
-                // 若 hot_reload 正在运行（reloading=true，另一线程在解析），此处保留
-                // pending=true，下帧 APOProcess 再触发。
-                if pending && !inner_ref.reloading {
-                    inner_ref.pending_reload = false;
-                    drop(inner);
-                    self.hot_reload();
-                    return;
+                // 过渡完成帧如需重载：RT 路径只保留 pending 并唤醒 watcher 线程，
+                // 由 watcher 在非实时上下文重试（解析/分配/取锁不落在音频线程）。
+                if pending {
+                    inner_ref.pending_reload = true;
+                    self.signal_reload();
                 }
                 return;
             } else {

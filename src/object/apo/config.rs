@@ -157,5 +157,5 @@ pub(crate) fn diag_append(line: &str) {
 }
 // ── 子模块 re-export（实现见 object/apo/reload.rs 与 rtdump.rs）────────────
 
-pub(crate) use super::reload::{WatcherState, hot_reload_impl, start_watcher, stop_watcher};
+pub(crate) use super::reload::{WatcherState, start_watcher, stop_watcher};
 pub(crate) use super::rtdump::{rt_dump_flush, rt_dump_open};

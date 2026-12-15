@@ -24,6 +24,8 @@ use super::rtdump::rt_dump_open;
 pub(crate) struct WatcherState {
     pub thread: Option<std::thread::JoinHandle<()>>,
     pub shutdown_event: Option<windows::Win32::Foundation::HANDLE>,
+    /// 重载请求事件（auto-reset）：RT 侧在过渡结束帧置位，watcher 醒来补做重载。
+    pub reload_event: Option<windows::Win32::Foundation::HANDLE>,
 }
 
 // SAFETY: 两个字段都是跨线程合法的"值型"句柄。`JoinHandle` 由 std 保证 Send/Sync；
@@ -53,9 +55,11 @@ pub(crate) fn start_watcher(apo: &ApoObject_Impl) -> Result<()> {
         return Ok(());
     }
 
-    // 1. 创建退出事件（manual-reset，初始 non-signaled）。
+    // 1. 创建退出事件（manual-reset，初始 non-signaled）与重载请求事件（auto-reset）。
     // Safety: CreateEventW 无安全属性、无名字；返回句柄由 watcher_state 持有，stop_watcher 释放。
     let shutdown_event = unsafe { CreateEventW(None, true, false, None)? };
+    // Safety: 同上；auto-reset 事件在 RT 侧 SetEvent 后由 wait 消费并自动复位。
+    let reload_event = unsafe { CreateEventW(None, false, false, None)? };
 
     // 2. 目录级监控器（不自启线程）。watch_dir = config_path 父目录。
     let config_path = apo
@@ -67,7 +71,7 @@ pub(crate) fn start_watcher(apo: &ApoObject_Impl) -> Result<()> {
         .parent()
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| std::path::Path::new(&config_path).to_path_buf());
-    let mut watcher = ConfigWatcher::new(watch_dir, shutdown_event);
+    let mut watcher = ConfigWatcher::new(watch_dir, shutdown_event, reload_event);
     if watcher.notify_handle().is_invalid() {
         // 目录不存在（FindFirstChangeNotificationW 失败）→ 释放事件，降级。
         // SAFETY: shutdown_event 由本函数上方的 CreateEventW 创建，且此刻尚未交给
@@ -75,11 +79,15 @@ pub(crate) fn start_watcher(apo: &ApoObject_Impl) -> Result<()> {
         let _ = unsafe { SetEvent(shutdown_event) };
         // SAFETY: 句柄由本函数创建且尚未移交，作用域内只关闭一次。
         let _ = unsafe { CloseHandle(shutdown_event) };
+        // SAFETY: reload_event 由本函数创建且尚未移交，作用域内只关闭一次。
+        let _ = unsafe { CloseHandle(reload_event) };
         log::warn!("start_watcher: watch dir unavailable — config hot-reload disabled");
         return Ok(());
     }
 
-    // 3. spawn 线程：wait_and_handle → hot_reload_impl；shutdown 事件置位 → 退出。
+    // 3. spawn 线程：wait_event → hot_reload_impl；shutdown 事件置位 → 退出。
+    //    重载请求事件（auto-reset）在 RT 侧置位后唤醒本线程，锁内发现 transition
+    //    仍在途时按 10ms 重试，直到过渡结束或 shutdown。
     let cfg = apo.config_path.clone();
     let inner = apo.mutex.clone();
     let clsid = apo.clsid;
@@ -87,11 +95,27 @@ pub(crate) fn start_watcher(apo: &ApoObject_Impl) -> Result<()> {
     let obj_ptr = Arc::as_ptr(&apo.mutex) as usize;
     let handle = std::thread::spawn(move || {
         loop {
-            if !watcher.wait_and_handle() {
+            if watcher.wait_event() == crate::config::watcher::WatchEvent::Shutdown {
                 break; // shutdown 或句柄失效。
             }
-            // 目录级变更 → 热重载（spec 短路 + 128KB 闸门内部处理）。
-            hot_reload_impl(&cfg, &inner, clsid, obj_ptr);
+            // 目录级变更或 RT 侧重载请求 → 热重载（spec 短路 + 128KB 闸门内部处理）。
+            loop {
+                hot_reload_impl(&cfg, &inner, clsid, obj_ptr);
+                // 过渡在途：重载被记 pending，等待过渡结束（RT 推进）后重试。
+                let still_pending = inner
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .pending_reload;
+                if !still_pending {
+                    break;
+                }
+                // 等待重载事件再次置位或 shutdown，最多 10ms 后重试。
+                if watcher.wait_event_with_timeout(10)
+                    == crate::config::watcher::WatchEvent::Shutdown
+                {
+                    return;
+                }
+            }
         }
     });
 
@@ -99,7 +123,12 @@ pub(crate) fn start_watcher(apo: &ApoObject_Impl) -> Result<()> {
     //    watcher 已 move 进线程（循环消费）；线程退出时 watcher Drop 自动关闭
     //    notify_handle（FindCloseChangeNotification），stop 只需 SetEvent + join。
     st.shutdown_event = Some(shutdown_event);
+    st.reload_event = Some(reload_event);
     st.thread = Some(handle);
+    apo.reload_event.store(
+        reload_event.0 as usize,
+        std::sync::atomic::Ordering::Release,
+    );
     Ok(())
 }
 
@@ -115,9 +144,13 @@ pub(crate) fn stop_watcher(apo: &ApoObject_Impl) {
     use windows::Win32::System::Threading::SetEvent;
 
     // 先取出事件与线程句柄，避免持 watcher_state 锁执行 join（审查 #8）。
-    let (evt, handle) = {
+    let (evt, reload, handle) = {
         let mut st = apo.watcher_state.lock().unwrap_or_else(|e| e.into_inner());
-        (st.shutdown_event.take(), st.thread.take())
+        (
+            st.shutdown_event.take(),
+            st.reload_event.take(),
+            st.thread.take(),
+        )
     };
 
     // 1. 置位退出事件（唤醒等待中的 wait_and_handle）。
@@ -125,6 +158,9 @@ pub(crate) fn stop_watcher(apo: &ApoObject_Impl) {
         // Safety: 事件句柄由 start_watcher 创建且有效。
         let _ = unsafe { SetEvent(evt) };
     }
+    // RT 侧只读原子镜像：先清零，再 join 线程并关闭句柄。
+    apo.reload_event
+        .store(0, std::sync::atomic::Ordering::Release);
 
     // 2. join 线程（确保已退出）。watcher 在线程内（move 消费），线程退出时
     //    watcher Drop 已关闭 notify_handle（FindCloseChangeNotification）。
@@ -135,6 +171,10 @@ pub(crate) fn stop_watcher(apo: &ApoObject_Impl) {
     // 3. 释放事件句柄。
     if let Some(evt) = evt {
         // Safety: 事件句柄由 start_watcher 创建且有效（此处唯一持有者，关闭后失效）。
+        let _ = unsafe { CloseHandle(evt) };
+    }
+    if let Some(evt) = reload {
+        // Safety: 重载事件句柄由 start_watcher 创建且有效（此处唯一持有者，关闭后失效）。
         let _ = unsafe { CloseHandle(evt) };
     }
 }
@@ -155,7 +195,8 @@ pub(crate) fn hot_reload_impl(
     {
         let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
         if guard.transition.is_some() || guard.reloading {
-            // 过渡在途：不丢弃，记 pending，过渡完成后 APOProcess 会触发一次重载。
+            // 过渡在途：不丢弃，记 pending，由 watcher 线程在过渡结束后重试
+            //（RT 侧只保留 pending 并唤醒 watcher）。
             // 若过渡对象已到终点但未被 APOProcess 清掉（实例可能未走 RT 路径），
             // 直接清掉陈旧 transition，让本次变更立即走正常解析。
             let finished = guard
