@@ -34,4 +34,16 @@ if command -v cargo >/dev/null 2>&1; then
     fi
 fi
 
+# ── Rust clippy（告警即失败）──
+if command -v cargo >/dev/null 2>&1; then
+    if ! cargo clippy --all-targets -- -D warnings >/dev/null 2>&1; then
+        echo "" >&2
+        echo "✗ cargo clippy 未通过，提交被拒绝。" >&2
+        echo "" >&2
+        echo "  逐条查看：  cargo clippy --all-targets -- -D warnings" >&2
+        echo "" >&2
+        exit 1
+    fi
+fi
+
 exit 0

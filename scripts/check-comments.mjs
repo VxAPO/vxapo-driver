@@ -1,14 +1,20 @@
 #!/usr/bin/env node
-// 注释纪律检查：注释只描述「现在是什么」，不描述「改过什么」。
-// 零依赖，三个仓库通用。退出码 1 表示有违规。
+// 注释纪律检查：注释只描述「现在是什么、为什么这样」，不描述「改过什么」。
+// 零依赖，三个仓库共用同一份。用法：node scripts/check-comments.mjs [目录]
+// 退出码 0 表示通过，1 表示有违规，2 表示参数或目录错误。
 import fs from "node:fs";
 import path from "node:path";
 
-const ROOT = process.argv[2] || process.cwd();
+const ROOT = path.resolve(process.argv[2] || process.cwd());
+if (!fs.existsSync(ROOT) || !fs.statSync(ROOT).isDirectory()) {
+  console.error("✗ 目录不存在或不是目录：" + ROOT);
+  process.exit(2);
+}
 const SKIP = new Set(["node_modules", ".git", "dist", "dist-electron", "target", ".vite", "coverage", ".audit"]);
 const SKIP_PATH = [
   /\/src\/lib\/generated\//,
   /\/protocol\/bindings\//,
+  /\/scripts\/protocol-bindings\//,
   /check-comments\.mjs$/,
 ];
 const EXT = new Set([".ts", ".tsx", ".mjs", ".js", ".cjs", ".rs", ".css", ".nsh", ".nsi"]);
@@ -29,7 +35,7 @@ const RULES = [
   // 只有跨文件引用外部计划时才判定违规。
   { re: /(与|见|按|同)\s*(install\s*|安装\s*)?Step\s*\d+/, kind: "外部编号", why: "引用跨文件的外部步骤编号" },
 
-  // ── 修改过程：注释不该记录「这一版改了什么」 ──
+  // ── 修改过程：注释不记录「这一版改了什么」 ──
   // 只抓明确的版本演进表述；「不再 X」这类描述当前行为的写法不在此列。
   // 只抓「把某实现替换成另一实现」的叙述；「换成 X 就会 Y」这类条件说明不算。
   { re: /(改由|移入(?!口)|搬出|搬入|原样搬出|抽到独立)/, kind: "修改过程", why: "描述改动动作" },
@@ -38,6 +44,7 @@ const RULES = [
   { re: /(已改为|已迁移|已废弃|已移除|已替换|不再经|不再由)/, kind: "修改过程", why: "描述变更结果" },
   { re: /(重构前|重构后|演进|升级为|替换为|替代原先)/, kind: "修改过程", why: "描述演进过程" },
   { re: /(本版|本次提交|上一版|旧实现是|新实现中)/, kind: "修改过程", why: "描述版本差异" },
+  { re: /(原实现|现已|曾各|曾出现|曾导致|旧实现|曾经|此前曾)/, kind: "修改过程", why: "描述旧状态或历史事故" },
   { re: /(踩过|踩的坑|踩坑| stumbled|曾出现过)/, kind: "修改过程", why: "描述历史事故" },
   { re: /★/, kind: "装饰符号", why: "去掉 ★ 标记" },
 
@@ -64,23 +71,80 @@ function walk(dir, acc = []) {
   return acc;
 }
 
+// 从一行代码里取出不在字符串字面量内的 `//` 起始位置；没有则返回 -1。
+function lineCommentStart(line) {
+  let quote = null;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (quote) {
+      if (ch === "\\") { i++; continue; }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === "`") { quote = ch; continue; }
+    if (ch === "/" && line[i + 1] === "/") return i;
+  }
+  return -1;
+}
+
+// 从一行代码里取出不在字符串字面量内的 `/*` 起始位置；没有则返回 -1。
+function blockCommentStart(line) {
+  let quote = null;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (quote) {
+      if (ch === "\\") { i++; continue; }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === "`") { quote = ch; continue; }
+    if (ch === "/" && line[i + 1] === "*") return i;
+  }
+  return -1;
+}
+
 function extractComments(file) {
   const ext = path.extname(file);
   const lines = fs.readFileSync(file, "utf8").split(/\r?\n/);
   const out = [];
   let inBlock = false;
   for (let i = 0; i < lines.length; i++) {
-    const t = lines[i].trim();
+    const raw = lines[i];
+    const t = raw.trim();
     let body = null;
     if (ext === ".rs") {
       if (t.startsWith("//")) body = t.replace(/^\/[/!]?\s?/, "");
+      else {
+        const k = lineCommentStart(raw);
+        if (k >= 0) body = raw.slice(k).replace(/^\/\/\s?/, "");
+      }
     } else if (ext === ".nsh" || ext === ".nsi") {
       if (t.startsWith(";")) body = t.replace(/^;+\s?/, "");
       else if (t.startsWith("#")) body = t.replace(/^#+\s?/, "");
     } else {
-      if (inBlock) { body = t.replace(/^\*+\s?/, "").replace(/\*\/$/, ""); if (t.includes("*/")) inBlock = false; }
-      else if (t.startsWith("//")) body = t.replace(/^\/+\s?/, "");
-      else if (t.startsWith("/*")) { body = t.replace(/^\/\*+\s?/, ""); if (!t.includes("*/")) inBlock = true; }
+      if (inBlock) {
+        body = t.replace(/^\*+\s?/, "").replace(/\*\/$/, "");
+        if (t.includes("*/")) inBlock = false;
+      } else if (t.startsWith("//")) body = t.replace(/^\/+\s?/, "");
+      else if (t.startsWith("/*")) {
+        body = t.replace(/^\/\*+\s?/, "");
+        if (!t.includes("*/")) inBlock = true;
+      } else {
+        const b = blockCommentStart(raw);
+        if (b >= 0) {
+          const rest = raw.slice(b);
+          const end = rest.indexOf("*/", 2);
+          if (end >= 0) {
+            body = rest.slice(2, end).replace(/^\*+\s?/, "");
+          } else {
+            body = rest.replace(/^\/\*+\s?/, "");
+            inBlock = true;
+          }
+        } else {
+          const k = lineCommentStart(raw);
+          if (k >= 0) body = raw.slice(k).replace(/^\/\/\s?/, "");
+        }
+      }
     }
     if (body === null) continue;
     out.push({ line: i + 1, text: body.trimEnd() });
