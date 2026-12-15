@@ -33,6 +33,7 @@
 //! `wet` / `dry` 字段忽略；`release_ms` 未声明，配置中出现按未知键拒绝。
 
 use crate::pipeline::dsp::filter::Filter;
+use crate::pipeline::realtime::contract::RtSafe;
 
 /// 固定软膝宽度（dB）。
 const KNEE_DB: f32 = 3.0;
@@ -174,6 +175,10 @@ impl CompressorFilter {
         }
     }
 }
+
+// SAFETY: process 只读写标量参数、包络状态与调用方 samples 切片，按 channel_indices
+// 截断帧数；不分配、不取锁、不做 I/O、不 panic。
+unsafe impl RtSafe for CompressorFilter {}
 
 impl Filter for CompressorFilter {
     fn initialize(&mut self, sample_rate: u32, channel_names: &[String]) -> Option<Vec<String>> {

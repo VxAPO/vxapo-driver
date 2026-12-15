@@ -16,6 +16,7 @@
 use crate::pipeline::dsp::biquad::{BiquadFilter, BiquadStructure, BiquadType, compute_coeffs};
 use crate::pipeline::dsp::filter::Filter;
 use crate::pipeline::dsp::math::clamp_gain_db;
+use crate::pipeline::realtime::contract::RtSafe;
 
 // ── 参数模型（随实现；聚合见 `dsp::model` 的 re-export）────────────────────
 
@@ -60,6 +61,10 @@ impl LoudnessFilter {
         }
     }
 }
+
+// SAFETY: process 只遍历 initialize 预构建的 biquads 并转发到 BiquadFilter::process，
+// 该实现同样满足 RtSafe；不分配、不取锁、不做 I/O、不 panic。
+unsafe impl RtSafe for LoudnessFilter {}
 
 impl Filter for LoudnessFilter {
     fn initialize(&mut self, sample_rate: u32, channel_names: &[String]) -> Option<Vec<String>> {

@@ -21,6 +21,7 @@ use crate::pipeline::dsp::math::{
     GAIN_SMOOTH_RERATE, GAIN_SMOOTH_STEPS_DEFAULT, GAIN_SNAP_THRESHOLD, MAX_GAIN_STEP_RATIO,
     db_to_linear as math_db_to_linear,
 };
+use crate::pipeline::realtime::contract::RtSafe;
 
 // ── 参数模型（随实现；聚合见 `dsp::model` 的 re-export）────────────────────
 
@@ -123,6 +124,10 @@ impl GainFilter {
         self.step_counter += 1;
     }
 }
+
+// SAFETY: process 只递增标量平滑状态并按 channel_indices 写 samples 切片，
+// 不分配、不取锁、不做 I/O、不 panic。
+unsafe impl RtSafe for GainFilter {}
 
 impl Filter for GainFilter {
     fn initialize(&mut self, _sample_rate: u32, channel_names: &[String]) -> Option<Vec<String>> {

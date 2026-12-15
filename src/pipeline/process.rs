@@ -345,9 +345,12 @@ mod tests {
     #[test]
     fn process_audio_in_place_same_buffer() {
         use crate::pipeline::dsp::filter::Filter;
+        use crate::pipeline::realtime::contract::RtSafe;
 
         #[derive(Debug)]
         struct Double;
+        // SAFETY: 测试假件 process 只把 samples 切片逐样本乘以 2.0，不分配、不取锁、不做 I/O。
+        unsafe impl RtSafe for Double {}
         impl Filter for Double {
             fn process(&mut self, samples: &mut [Vec<f32>], frame_count: usize) {
                 for ch in samples.iter_mut() {

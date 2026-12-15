@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::marker::PhantomData;
 
-use crate::pipeline::realtime::contract::RealtimeContext;
+use crate::pipeline::realtime::contract::{RealtimeContext, RtSafe};
 
 // ══════════════════════════════════════════════════════════════════════════════
 // Filter trait
@@ -17,12 +17,13 @@ use crate::pipeline::realtime::contract::RealtimeContext;
 /// 音频处理过滤器 trait（规范）。
 ///
 /// 所有 DSP 滤波器实现此 trait。
-/// `process` 方法运行在实时音频线程中，禁止堆分配、互斥锁、I/O、panic。
-pub trait Filter: Send + Sync + std::fmt::Debug {
+/// `process` 是实时可达方法，不分配、不取锁、不做 I/O、不 panic。
+/// `initialize` / `set_channel_indices` / `reset` 属控制路径，可分配与重建内部缓冲。
+pub trait Filter: Send + Sync + std::fmt::Debug + RtSafe {
     /// 处理一帧音频数据（实时路径，去交织空间）。
     ///
     /// `samples[channel][frame]`，就地修改。
-    /// 不得进行堆分配、I/O、panic。
+    /// 不得进行堆分配、取锁、I/O、panic。
     fn process(&mut self, samples: &mut [Vec<f32>], frame_count: usize);
 
     /// 初始化过滤器。
@@ -108,6 +109,9 @@ pub(crate) fn effective_frame_count(
 #[derive(Debug, Clone, Copy)]
 pub struct PassthroughFilter;
 
+// SAFETY: PassthroughFilter 无字段、无状态；process 为空操作，不分配、不取锁、不做 I/O、不 panic。
+unsafe impl RtSafe for PassthroughFilter {}
+
 impl Filter for PassthroughFilter {
     fn process(&mut self, _samples: &mut [Vec<f32>], _frame_count: usize) {}
 
@@ -131,6 +135,10 @@ impl ChannelScopedFilter {
         Self { inner, indices }
     }
 }
+
+// SAFETY: ChannelScopedFilter::process 转发到 dyn Filter 的 process；内层实现均满足 RtSafe，
+// 包装层只在控制路径改写 indices，RT 路径不分配、不取锁、不做 I/O、不 panic。
+unsafe impl RtSafe for ChannelScopedFilter {}
 
 impl Filter for ChannelScopedFilter {
     fn process(&mut self, samples: &mut [Vec<f32>], frame_count: usize) {
@@ -203,6 +211,9 @@ pub struct DspContext {
     #[allow(dead_code)]
     pub variables: HashMap<String, f64>,
     /// RT 编译期见证：标记此配置服务于实时路径。
+    ///
+    /// 本结构含 `Vec` / `String` / `HashMap`，只在非 RT 的配置构建与初始化阶段构造；
+    /// RT 路径复用 `initialize` 预分配的缓冲并读取标量字段，不在此结构上分配或取锁。
     pub rt_marker: PhantomData<RealtimeContext>,
 }
 

@@ -13,6 +13,7 @@
 //! 作为默认值谐波过量、听感发毛）
 
 use crate::pipeline::dsp::filter::Filter;
+use crate::pipeline::realtime::contract::RtSafe;
 
 /// 默认 Aural Tune（对应原 Quick preset 1 / MIDI 53 映射，约 1.76 kHz）。
 pub const DEFAULT_TUNE_HZ: f32 = 1760.0;
@@ -99,6 +100,10 @@ impl AuralEnhancerFilter {
         }
     }
 }
+
+// SAFETY: process 只在 initialize 预分配的 states/scratch 上计算，按 channel_indices
+// 读写 samples；不分配、不取锁、不做 I/O、不 panic。
+unsafe impl RtSafe for AuralEnhancerFilter {}
 
 impl Filter for AuralEnhancerFilter {
     fn initialize(&mut self, sample_rate: u32, channel_names: &[String]) -> Option<Vec<String>> {

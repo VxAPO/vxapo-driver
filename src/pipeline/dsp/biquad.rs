@@ -19,6 +19,7 @@ use crate::pipeline::dsp::math::{
     FILTER_CUT_FLOOR_DB, FILTER_FREQ_MAX_RATIO, FILTER_FREQ_MIN_HZ, Q_MAX, Q_MIN, clamp_gain_db,
     is_stable_biquad, warn_rate_limited,
 };
+use crate::pipeline::realtime::contract::RtSafe;
 
 // ══════════════════════════════════════════════════════════════════════════════
 // Biquad 系数
@@ -582,6 +583,10 @@ impl BiquadFilter {
         out
     }
 }
+
+// SAFETY: process 只在 initialize 预分配的 DF1/DF2/DF2T 状态上计算，按 channel_indices
+// 读写 samples；SIMD 路径只调用 SSE2/FMA intrinsics，不分配、不取锁、不做 I/O、不 panic。
+unsafe impl RtSafe for BiquadFilter {}
 
 impl Filter for BiquadFilter {
     fn initialize(&mut self, _sample_rate: u32, channel_names: &[String]) -> Option<Vec<String>> {
