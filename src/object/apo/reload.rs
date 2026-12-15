@@ -55,7 +55,9 @@ pub(crate) fn create_reload_event() -> usize {
 }
 
 /// 关闭重载请求事件：原子槽清零并关闭旧句柄，重复调用无副作用。
-pub(crate) fn close_reload_event(slot: &AtomicUsize) {
+///
+/// 返回实际关闭的句柄值；槽为空时返回 0，调用方据此确定性判断本次是否执行了关闭。
+pub(crate) fn close_reload_event(slot: &AtomicUsize) -> usize {
     use windows::Win32::Foundation::{CloseHandle, HANDLE};
 
     let raw = slot.swap(0, Ordering::AcqRel);
@@ -64,6 +66,7 @@ pub(crate) fn close_reload_event(slot: &AtomicUsize) {
         // 表示本次调用是唯一取得关闭权的执行者，且调用方已停止 watcher 线程。
         let _ = unsafe { CloseHandle(HANDLE(raw as *mut core::ffi::c_void)) };
     }
+    raw
 }
 
 /// 停止 watcher 线程：取出 shutdown 事件与线程句柄，释放状态锁后按

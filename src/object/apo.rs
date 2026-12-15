@@ -61,6 +61,9 @@ pub struct ApoObject {
     /// 重载请求事件句柄的原子镜像（auto-reset）：`ApoObject::new` 创建，Drop 关闭。
     /// RT 侧只读 + SetEvent；watcher 周期只借用同一句柄。0 表示创建失败。
     reload_event: AtomicUsize,
+    /// 测试观测：Drop 经 `close_reload_event` 实际关闭重载事件的次数。
+    #[cfg(test)]
+    pub(crate) reload_event_closes: Arc<AtomicUsize>,
     /// 子 APO：Initialize 创建，失败降级 None。
     /// Arc<Mutex>：&self 可写 + 控制线程（Initialize/Lock/Unlock）持有；
     /// RT 路径 APOProcess 锁 inner 前短锁读取（引擎保证不重叠，无实际阻塞）。
@@ -82,6 +85,8 @@ impl ApoObject {
             config_path: Arc::new(Mutex::new(DEFAULT_CONFIG_PATH.to_owned())),
             watcher_state: Arc::new(Mutex::new(WatcherState::default())),
             reload_event: AtomicUsize::new(reload_event),
+            #[cfg(test)]
+            reload_event_closes: Arc::new(AtomicUsize::new(0)),
             child_apo: Arc::new(Mutex::new(None)),
         }
     }
@@ -105,7 +110,13 @@ impl Drop for ApoObject {
     fn drop(&mut self) {
         // 先停 watcher 并 join，确保后续句柄关闭时没有 watcher 线程访问。
         reload::stop_watcher_state(&self.watcher_state);
-        reload::close_reload_event(&self.reload_event);
+        let closed = reload::close_reload_event(&self.reload_event);
+        #[cfg(test)]
+        if closed != 0 {
+            self.reload_event_closes.fetch_add(1, Ordering::AcqRel);
+        }
+        #[cfg(not(test))]
+        let _ = closed;
         ref_count::decrement();
     }
 }
