@@ -25,6 +25,40 @@ fn target_db(bands: &[PeqBand], freq: f32, sr: u32) -> f32 {
     bands.iter().map(|b| band_response_db(b, freq, sr)).sum()
 }
 
+/// 低采样率高频 peaking：fc=20k 超过 0.45*sr=14.4k，compute_coeffs 夹到 14.4k，
+/// 系数有限且稳定；NaN gain 走 clamp_gain_db 归一为 0 dB（直通），不产出 NaN。
+#[test]
+fn peaking_high_fc_and_nan_gain_are_guarded() {
+    let high = PeqBand {
+        fc: 20_000.0,
+        gain_db: 6.0,
+        q: 1.0,
+        kind: PeqBandType::Peaking,
+    };
+    let bq = Biquad::from_band(&high, 32_000).expect("高频 peaking 系数应可用");
+    assert!(bq.b0.is_finite() && bq.b1.is_finite() && bq.b2.is_finite());
+    assert!(bq.a1.is_finite() && bq.a2.is_finite());
+    assert!(bq.a2.abs() < 1.0 && bq.a1.abs() < 1.0 + bq.a2);
+
+    // NaN gain 经 clamp_gain_db 归一为 0 dB，等价直通。
+    let nan = PeqBand {
+        fc: 1000.0,
+        gain_db: f32::NAN,
+        q: 1.0,
+        kind: PeqBandType::Peaking,
+    };
+    let bq = Biquad::from_band(&nan, 48_000);
+    if let Some(bq) = bq {
+        assert!(bq.b0.is_finite() && bq.b1.is_finite() && bq.b2.is_finite());
+        assert!(bq.a1.is_finite() && bq.a2.is_finite());
+        assert!(
+            (bq.b0 - 1.0).abs() < 1e-3,
+            "NaN gain 应等价直通，got {}",
+            bq.b0
+        );
+    }
+}
+
 #[test]
 fn peaking_response_math() {
     // 单段 1 kHz +6 dB：中心 = 6 dB，远离中心 ≈ 0。

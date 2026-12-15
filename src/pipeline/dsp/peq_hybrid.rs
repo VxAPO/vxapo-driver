@@ -109,67 +109,28 @@ struct BiquadState {
 impl Biquad {
     /// 按 PEQ 段类型计算 RBJ biquad 系数。
     ///
-    /// peaking 段保留既有本地 f64 计算路径（行为不变）；shelf/pass 段统一走
-    /// `biquad::compute_coeffs`（f64 中间计算 + 有限性/稳定性护栏 + 深切地板回退），
+    /// 全部段类型统一走 `biquad::compute_coeffs`：f64 中间计算、fc 夹到
+    /// `0.45*sr`、q/gain 限幅、有限性/稳定性校验与深切地板回退，
     /// 与生产 biquad 模块同一数值路径。
     fn from_band(band: &PeqBand, sr: u32) -> Option<Self> {
-        match band.kind {
-            PeqBandType::Peaking => Self::peaking(band.fc, band.gain_db, band.q, sr),
-            _ => {
-                let filter_type = match band.kind {
-                    PeqBandType::LowShelf => BiquadType::LowShelf,
-                    PeqBandType::HighShelf => BiquadType::HighShelf,
-                    PeqBandType::LowPass => BiquadType::LowPass,
-                    PeqBandType::HighPass => BiquadType::HighPass,
-                    PeqBandType::Peaking => unreachable!(),
-                };
-                let c = compute_coeffs(filter_type, band.fc, band.gain_db, band.q, sr);
-                if !c.is_valid() || c == crate::pipeline::dsp::biquad::BiquadCoeffs::BYPASS {
-                    return None;
-                }
-                Some(Self {
-                    b0: c.b0,
-                    b1: c.b1,
-                    b2: c.b2,
-                    a1: c.a1,
-                    a2: c.a2,
-                })
-            }
-        }
-    }
-
-    /// RBJ peaking（f64 计算，归一化 + 二阶朱利稳定性检查；不稳定返回 None）。
-    fn peaking(fc: f32, gain_db: f32, q: f32, sr: u32) -> Option<Self> {
-        if sr == 0 || !fc.is_finite() || !q.is_finite() || q <= 0.0 {
-            return None;
-        }
-        let sr = sr as f64;
-        let w0 = 2.0 * std::f64::consts::PI * fc as f64 / sr;
-        let cos_w0 = w0.cos();
-        let sin_w0 = w0.sin();
-        let alpha = sin_w0 / (2.0 * q as f64);
-        let sqrt_a = 10.0_f64.powf(gain_db as f64 / 80.0);
-        let a = sqrt_a * sqrt_a;
-
-        let b0 = 1.0 + alpha * a;
-        let b1 = -2.0 * cos_w0;
-        let b2 = 1.0 - alpha * a;
-        let a0 = 1.0 + alpha / a;
-        let a1 = -2.0 * cos_w0;
-        let a2 = 1.0 - alpha / a;
-
-        let c = Self {
-            b0: (b0 / a0) as f32,
-            b1: (b1 / a0) as f32,
-            b2: (b2 / a0) as f32,
-            a1: (a1 / a0) as f32,
-            a2: (a2 / a0) as f32,
+        let filter_type = match band.kind {
+            PeqBandType::Peaking => BiquadType::Peaking,
+            PeqBandType::LowShelf => BiquadType::LowShelf,
+            PeqBandType::HighShelf => BiquadType::HighShelf,
+            PeqBandType::LowPass => BiquadType::LowPass,
+            PeqBandType::HighPass => BiquadType::HighPass,
         };
-        // 二阶朱利判据：|a2| < 1 且 |a1| < 1 + a2。
-        if c.a2.abs() >= 1.0 || c.a1.abs() >= 1.0 + c.a2 {
+        let c = compute_coeffs(filter_type, band.fc, band.gain_db, band.q, sr);
+        if !c.is_valid() || c == crate::pipeline::dsp::biquad::BiquadCoeffs::BYPASS {
             return None;
         }
-        Some(c)
+        Some(Self {
+            b0: c.b0,
+            b1: c.b1,
+            b2: c.b2,
+            a1: c.a1,
+            a2: c.a2,
+        })
     }
 
     fn process(&self, st: &mut BiquadState, x: f32) -> f32 {
