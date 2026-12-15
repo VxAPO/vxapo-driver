@@ -129,7 +129,9 @@ impl Filter for LoudnessFilter {
 
 /// 简化的 ISO 226 曲线近似。
 ///
-/// 返回该频率在给定 phon 差值下的增益调整量（dB）。
+/// `phon_diff` 是目标 phon 减参考 phon。返回该频率的增益调整量（dB）：
+/// 目标声压级低于参考级时人耳对低频更不敏感，低频取正增益提升；
+/// 目标声压级高于参考级时取负增益削减。
 ///
 /// 这是一个粗糙的近似，完整实现需要 ISO 226 查表 + 插值。
 fn iso_226_approx(freq: f32, phon_diff: f32) -> f32 {
@@ -148,7 +150,7 @@ fn iso_226_approx(freq: f32, phon_diff: f32) -> f32 {
         0.05
     };
 
-    clamp_gain_db(phon_diff * freq_factor)
+    clamp_gain_db(-phon_diff * freq_factor)
 }
 
 // ══════════════════════════════════════════════════════════════════════════════
@@ -227,5 +229,54 @@ mod tests {
         let input = samples.clone();
         filter.process(&mut samples, 3);
         assert_eq!(samples, input);
+    }
+
+    /// 等响补偿方向：目标声压级低于参考级时低频取正增益（小音量提升低频），
+    /// 高于参考级时低频取负增益；参考级平直。
+    #[test]
+    fn iso_226_compensation_direction() {
+        // 40 phon 相对 80 phon 参考：低频提升、高频提升、中频微调。
+        assert!(
+            iso_226_approx(50.0, -40.0) > 0.0,
+            "小音量 50Hz 应提升，got {}",
+            iso_226_approx(50.0, -40.0)
+        );
+        assert!(
+            iso_226_approx(50.0, -40.0) > 10.0,
+            "40 phon 相对 80 phon 的 50Hz 提升应显著，got {}",
+            iso_226_approx(50.0, -40.0)
+        );
+        assert!(iso_226_approx(10000.0, -40.0) > 0.0);
+        assert!(iso_226_approx(1000.0, -40.0) > 0.0);
+        // 反向（目标高于参考）：补偿方向翻转。
+        assert!(iso_226_approx(50.0, 40.0) < 0.0);
+        assert!(iso_226_approx(10000.0, 40.0) < 0.0);
+        // 参考级：平直。
+        assert_eq!(iso_226_approx(50.0, 0.0), 0.0);
+    }
+
+    /// 40 phon / 80 phon 参考的滤波器把 50 Hz 正弦放大，且参考级输出等于输入。
+    #[test]
+    fn low_phon_boosts_bass_rms() {
+        let sr = 48_000u32;
+        let frames = 48_000usize;
+        let mut filter = LoudnessFilter::new(40.0, 80.0);
+        filter.initialize(sr, &stereo_names());
+        let mut samples = vec![vec![0.0f32; frames]; 2];
+        for i in 0..frames {
+            let v = 0.25 * (std::f32::consts::TAU * 50.0 * i as f32 / sr as f32).sin();
+            samples[0][i] = v;
+            samples[1][i] = v;
+        }
+        let in_rms = (0.25f32 * 0.25 / 2.0).sqrt();
+        filter.process(&mut samples, frames);
+        let start = frames / 2;
+        let out_rms = (samples[0][start..].iter().map(|x| x * x).sum::<f32>()
+            / (frames - start) as f32)
+            .sqrt();
+        assert!(
+            out_rms > in_rms * 1.1,
+            "40 phon 50Hz 输出应大于输入：in {in_rms:.4} out {out_rms:.4}"
+        );
     }
 }
