@@ -254,3 +254,52 @@ fn reload_event_reused_across_watcher_cycles() {
     }
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// 过渡卡住时（pending_reload=true 且 transition 未结束），watcher 线程按节拍重试，
+/// 约 1 秒内调用 hot_reload_impl 次数有界（节拍 250ms → <=8 次，而非空转的约 60 次）。
+#[test]
+fn pending_watcher_retries_are_throttled() {
+    use crate::pipeline::dsp::transition::SmoothingProvider;
+    use std::sync::atomic::Ordering;
+
+    let (dir, cfg) = temp_config("pending_throttle");
+    let obj = boxed_apo(&cfg);
+    let apo: &ApoObject_Impl = &obj;
+    // 注入尚未结束的过渡并置 pending：目录无变更、无 RT 推进，只有 watcher 节拍。
+    {
+        let mut inner = apo.mutex.lock().unwrap();
+        let mut sm = SmoothingProvider::new(480);
+        sm.begin();
+        inner.transition = Some(sm);
+        inner.pending_reload = true;
+    }
+    start_watcher(apo).unwrap();
+    // 触发一次目录事件进入热重载：首次尝试看到过渡在途而置 pending，
+    // 之后无新事件，只有 watcher 的节拍重试。
+    std::fs::write(&cfg, "version = 1\n").unwrap();
+    for _ in 0..100 {
+        if apo.mutex.lock().unwrap().pending_reload {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(
+        apo.mutex.lock().unwrap().pending_reload,
+        "目录事件应把重载标记为待处理"
+    );
+    let before = HOT_RELOAD_CALLS.load(Ordering::Relaxed);
+    std::thread::sleep(std::time::Duration::from_millis(1000));
+    let calls = HOT_RELOAD_CALLS.load(Ordering::Relaxed) - before;
+    stop_watcher(apo);
+    assert!(
+        (1..=8).contains(&calls),
+        "待重载节拍内 1 秒调用 hot_reload 应为 1..=8 次，实测 {calls}"
+    );
+    {
+        let mut inner = apo.mutex.lock().unwrap();
+        inner.transition = None;
+        inner.pending_reload = false;
+    }
+    drop(obj);
+    let _ = std::fs::remove_dir_all(dir);
+}

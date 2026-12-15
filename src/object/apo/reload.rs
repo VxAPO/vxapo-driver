@@ -162,8 +162,8 @@ pub(crate) fn start_watcher(apo: &ApoObject_Impl) -> Result<()> {
     }
 
     // 3. spawn 线程：wait_event → hot_reload_impl；shutdown 事件置位 → 退出。
-    //    重载请求事件（auto-reset）在 RT 侧置位后唤醒本线程，锁内发现 transition
-    //    仍在途时按 10ms 重试，直到过渡结束或 shutdown。
+    //    重载请求事件（auto-reset）在 RT 侧置位后唤醒本线程；transition 仍在途时
+    //    进入待重载，按 250ms 节拍等待事件或超时重试，直到过渡结束或 shutdown。
     let cfg = apo.config_path.clone();
     let inner = apo.mutex.clone();
     let clsid = apo.clsid;
@@ -185,11 +185,12 @@ pub(crate) fn start_watcher(apo: &ApoObject_Impl) -> Result<()> {
                 if !still_pending {
                     break;
                 }
-                // 等待重载事件再次置位或 shutdown，最多 10ms 后重试。
-                if watcher.wait_event_with_timeout(10)
-                    == crate::config::watcher::WatchEvent::Shutdown
-                {
-                    return;
+                // 待重载期间：等待重载事件、目录事件或 shutdown，最多一个节拍；
+                // 超时后回到循环再做一次轻量检查，避免过渡卡住时紧密自旋。
+                match watcher.wait_event_timeout(PENDING_RETRY_WAIT_MS) {
+                    crate::config::watcher::WatchEvent::Shutdown => return,
+                    crate::config::watcher::WatchEvent::DirectoryChanged
+                    | crate::config::watcher::WatchEvent::Timeout => {}
                 }
             }
         }
@@ -219,6 +220,8 @@ pub(crate) fn hot_reload_impl(
     clsid: GUID,
     obj_ptr: usize,
 ) {
+    #[cfg(test)]
+    HOT_RELOAD_CALLS.fetch_add(1, Ordering::Relaxed);
     // RT-safety 契约：本函数取 Mutex、做文件 I/O、分配内存，
     // **绝不允许**在实时线程上执行（会造成爆音/死锁）。它由 watcher 后台线程调用，
     // 该线程与 RT 线程并发，用 thread-local 上下文断言二者不会串。
@@ -239,10 +242,12 @@ pub(crate) fn hot_reload_impl(
             if finished {
                 guard.transition = None;
             } else {
-                guard.pending_reload = true;
+                let first_pending = mark_pending_first(&mut guard);
                 let msg = format!("RELOAD pending(transition) clsid={clsid:?} obj=0x{obj_ptr:x}");
                 drop(guard);
-                diag_append(&msg); // 锁外写盘（不持 inner 锁做磁盘 I/O）
+                if first_pending {
+                    diag_append(&msg); // 锁外写盘（不持 inner 锁做磁盘 I/O）
+                }
                 return;
             }
         }
@@ -337,6 +342,22 @@ pub(crate) fn hot_reload_impl(
         "RELOAD applied clsid={clsid:?} path={config_path} filters={filter_count} spec={spec_len}"
     ));
 }
+
+/// 待重载节拍（毫秒）：过渡未结束时 watcher 线程的等待上限，超时后重试一次，
+/// 上限约 4 次/秒；过渡结束或 shutdown 由事件立即唤醒。
+const PENDING_RETRY_WAIT_MS: u32 = 250;
+
+/// 置位待重载并返回本次是否为从「无待重载」到「有待重载」的首次置位。
+/// 仅在首次置位时写 pending 诊断日志，避免卡住时日志刷屏。
+fn mark_pending_first(guard: &mut ApoObjectInner) -> bool {
+    let first = !guard.pending_reload;
+    guard.pending_reload = true;
+    first
+}
+
+/// 测试计数：hot_reload_impl 被调用的次数（验证待重载期间的重试节拍）。
+#[cfg(test)]
+static HOT_RELOAD_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// RAII 清位：`reloading` 表示“正在解析中”，任意提前返回路径
 /// （大小闸门/解析失败/spec 相同/add_filter 失败/二次过渡）都必须复位，
