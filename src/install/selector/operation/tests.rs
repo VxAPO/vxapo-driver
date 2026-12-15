@@ -1,5 +1,5 @@
 use super::execute::*;
-use super::helpers::{ensure_fx_properties_at, record_value_backup};
+use super::helpers::{delete_processing_modes, ensure_fx_properties_at, record_value_backup};
 use super::*;
 
 #[test]
@@ -284,4 +284,44 @@ fn restore_sysfx_slot_change_targets_endpoint_key() {
         }
     }
     assert_eq!(changes[0].key_path, endpoint);
+}
+
+#[test]
+fn delete_processing_modes_removes_installed_pids_only() {
+    use windows::Win32::System::Registry::HKEY_CURRENT_USER;
+
+    // 安装写入的 {d3993a3f-...},5/6/7 全部清理，其它值保留。
+    const TEST_ROOT: &str = r"SOFTWARE\VxAPO_Test_ProcessingModes";
+    let _ = crate::sys::registry::delete_tree(HKEY_CURRENT_USER, TEST_ROOT);
+    let key = RegKey::create(HKEY_CURRENT_USER, TEST_ROOT).unwrap();
+    for pid in [5u32, 6, 7] {
+        key.write_sz(
+            &format!("{{d3993a3f-99c2-4402-b5ec-a92a0367664b}},{pid}"),
+            "{C18E2F7E-8E4B-4C1F-9A2E-3A5C1E5D5F6A}",
+        )
+        .unwrap();
+    }
+    key.write_sz("keep", "value").unwrap();
+    key.write_sz(
+        "{d3993a3f-99c2-4402-b5ec-a92a0367664b},8",
+        "{C18E2F7E-8E4B-4C1F-9A2E-3A5C1E5D5F6A}",
+    )
+    .unwrap();
+
+    delete_processing_modes(&key);
+    for pid in [5u32, 6, 7] {
+        assert!(
+            key.read_value(&format!("{{d3993a3f-99c2-4402-b5ec-a92a0367664b}},{pid}"))
+                .is_err(),
+            "安装写入的 ProcessingModes {pid} 应被删除"
+        );
+    }
+    assert_eq!(key.read_sz("keep").as_deref(), Some("value"));
+    assert!(
+        key.read_sz("{d3993a3f-99c2-4402-b5ec-a92a0367664b},8")
+            .is_some(),
+        "非安装写入的 PID 保留"
+    );
+    drop(key);
+    let _ = crate::sys::registry::delete_tree(HKEY_CURRENT_USER, TEST_ROOT);
 }
