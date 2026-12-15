@@ -20,6 +20,7 @@ mod plan;
 mod types;
 
 pub use heal::*;
+pub(super) use plan::plan_takeover_for_key;
 pub use plan::*;
 pub use types::*;
 

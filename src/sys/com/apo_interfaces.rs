@@ -38,7 +38,7 @@ pub use windows::Win32::Media::Audio::Apo::IAudioProcessingObjectConfiguration_I
 pub use windows::Win32::Media::Audio::Apo::IAudioProcessingObjectRT_Impl;
 
 // IAudioSystemEffects（marker 接口，EAPO 对齐）：`_Impl` 空体（windows-rs 0.62.2
-// Apo/mod.rs:1109 `pub trait IAudioSystemEffects_Impl: IUnknownImpl {}`），
+// windows crate Apo/mod.rs:1109 `pub trait IAudioSystemEffects_Impl: IUnknownImpl {}`），
 // 独立父槽位（SFX/MFX/EFX）时引擎 QI 此接口确认「系统效果」，缺失则拒载。
 pub use windows::Win32::Media::Audio::Apo::IAudioSystemEffects;
 pub use windows::Win32::Media::Audio::Apo::IAudioSystemEffects_Impl;

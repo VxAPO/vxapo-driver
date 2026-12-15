@@ -2,8 +2,8 @@ use super::heal::{HealAction, msfx_heal_action};
 use super::plan::{
     changes_to_backups, decode_backups, encode_backups, is_ms_mode_clsid, is_ms_stream_clsid,
     is_vxapo_clsid, normalize_device_id, plan_fx_slot_restore, plan_msfx_restore,
-    plan_takeover_for_key,
 };
+use super::plan_takeover_for_key;
 use super::types::{
     DEVICE_CLASSES_ROOT, FX_SLOT_MFX_VALUE_NAME, FX_SLOT_SFX_VALUE_NAME, KS_RENDER_CLASS,
     MS_CAPX_MODE_CLSID, MS_CAPX_STREAM_CLSID, PKEY_FX_MODE_EFFECT_CLSID,

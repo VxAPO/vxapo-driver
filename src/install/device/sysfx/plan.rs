@@ -138,7 +138,7 @@ pub fn plan_msfx_takeover(
     let mut changes = Vec::new();
     for path in paths {
         let key = RegKey::open(HKEY_LOCAL_MACHINE, path)?;
-        changes.extend(plan_takeover_for_key(
+        changes.extend(super::plan_takeover_for_key(
             &key,
             path,
             mode,
@@ -153,7 +153,7 @@ pub fn plan_msfx_takeover(
 ///
 /// 只生成针对模板值 `PKEY_FX_STREAM_EFFECT_CLSID` / `PKEY_FX_MODE_EFFECT_CLSID`
 /// 的变更；端点 `FxProperties` 槽位值由安装流程按 [`ApoSlot`] 管理。
-pub(super) fn plan_takeover_for_key(
+pub(in crate::install::device) fn plan_takeover_for_key(
     key: &RegKey,
     path: &str,
     mode: InstallMode,
