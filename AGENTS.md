@@ -4,6 +4,18 @@
 
 ---
 
+## 0. 模块文件布局：`foo.rs` + `foo/` 并存
+
+模块拆分采用 Rust 2018 模块布局：父模块根文件 `foo.rs` 与同名子目录 `foo/` 并存。
+
+- 示例：`src/object/apo/process.rs` 声明 `mod lock;`，子模块位于
+  `src/object/apo/process/lock.rs`；父模块继续用 `pub mod process;` 引入。
+- 不使用 `mod.rs`；同一模块只保留一种布局，不混用 `foo.rs` 与 `foo/mod.rs`。
+- 模块根文件负责子模块声明与 re-export，原有模块路径下的对外条目保持可见。
+- 拆分重构不得删除原有模块文件另起 `mod.rs`；新增子模块直接落在同名子目录下。
+
+---
+
 ## 1. 格式：`cargo fmt` 是唯一权威
 
 - 风格配置在 `rustfmt.toml`（`style_edition = "2024"`、`newline_style = "Unix"`）。
