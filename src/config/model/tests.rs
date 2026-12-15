@@ -215,6 +215,20 @@ fn foreign_field_rejected() {
     assert!(err.to_string().contains("does not apply to 'peq'"));
 }
 
+/// 顶层未知键拒绝；depth/intensity 已从字段表移除，按 TOML 未知字段拒绝。
+#[test]
+fn top_level_unknown_key_and_removed_fields_rejected() {
+    let err = convert("bogus = 1\n").unwrap_err();
+    assert!(err.to_string().contains("TOML error"), "{err}");
+    assert!(err.to_string().contains("bogus"), "{err}");
+
+    let err = convert("[[effects]]\ntype = \"wide\"\ndepth = 1\n").unwrap_err();
+    assert!(err.to_string().contains("unknown key 'depth'"), "{err}");
+
+    let err = convert("[[effects]]\ntype = \"wide\"\nintensity = 1\n").unwrap_err();
+    assert!(err.to_string().contains("unknown key 'intensity'"), "{err}");
+}
+
 #[test]
 fn band_count_out_of_range_rejected() {
     let mut s = String::from("[[effects]]\ntype = \"peq\"\n");

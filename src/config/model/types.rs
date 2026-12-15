@@ -6,7 +6,9 @@ use super::*;
 
 #[allow(dead_code)] // serde 反序列化需要 version/meta 字段，driver 不读取
 /// 顶层 TOML 文件模型。
+/// 未知顶层键拒绝（`deny_unknown_fields`），只接受 version/enabled/meta/effects。
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FileModel {
     #[serde(default = "default_version")]
     pub version: u32,
@@ -53,8 +55,6 @@ pub struct FileEffect {
     pub gain_db: Option<f32>,
     #[serde(default)]
     pub crossover_hz: Option<f32>,
-    #[serde(default)]
-    pub depth: Option<f32>,
     #[serde(default)]
     pub air: Option<f32>,
     #[serde(default)]
@@ -132,8 +132,6 @@ pub struct FileEffect {
     pub attack_ms: Option<f32>,
     #[serde(default)]
     pub mix: Option<f32>,
-    #[serde(default)]
-    pub intensity: Option<f32>,
     #[serde(default)]
     pub phon: Option<f32>,
     #[serde(default)]

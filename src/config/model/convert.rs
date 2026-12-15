@@ -192,8 +192,6 @@ impl FileEffect {
             ("lift", self.lift.is_some()),
             ("attack_ms", self.attack_ms.is_some()),
             ("mix", self.mix.is_some()),
-            ("intensity", self.intensity.is_some()),
-            ("depth", self.depth.is_some()),
             ("air", self.air.is_some()),
             ("side_itd", self.side_itd.is_some()),
             ("gain", self.gain.is_some()),
@@ -419,7 +417,7 @@ impl FileEffect {
                 Some(v) => finite_range(v, 0.0, 1.0, file, idx, "gain")?,
                 None => d.gain,
             },
-            // 空气吸收：只认显式 air（旧 depth / intensity 回退已删除）。
+            // 空气吸收：只认显式 air。
             air: match self.air {
                 Some(v) => finite_range(v, 0.0, 1.0, file, idx, "air")?,
                 None => d.air,
