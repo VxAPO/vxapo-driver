@@ -69,6 +69,10 @@ pub use crate::object::vx_reg_props::{CLSID_VXAPO_POST_MIX, CLSID_VXAPO_PRE_MIX}
 // sys：GUID 格式化与注册表访问
 pub use crate::sys::com::prelude::guid_to_string;
 pub use crate::sys::registry::{RegKey, RegValue};
+// sys：注册表路径与值名单一来源
+pub use crate::sys::reg_paths::{
+    DEVICE_TEST_PIPE_VALUE, VXAPO_REG_ROOT, audio_engine_apo_path, clsid_inproc_server_path,
+};
 // utils：统一错误类型（公开 API 的签名使用）
 pub use crate::utils::guid::parse_snapshot_guid;
 pub use crate::utils::vx_error::VxApoError;
