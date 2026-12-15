@@ -811,6 +811,9 @@ impl ApoObject {
                     max_frames,
                 )
             };
+            // 输入峰值在构造输出切片前算完：in-place 场景输入与输出可能指向同一块
+            // 缓冲，输出 `&mut` 切片构造时输入共享引用的使用已经结束。
+            let in_peak = input_slice.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
 
             // 旧链 → temp_buffer_old。
             let mut old_ready = true;
@@ -886,7 +889,6 @@ impl ApoObject {
             // 诊断：过渡混合帧也记录输入/输出峰值。
             {
                 let secs = rt_diag_secs();
-                let in_peak = input_slice.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
                 let out_peak = out_slice.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
                 record_rt_call(
                     inner_ref,
