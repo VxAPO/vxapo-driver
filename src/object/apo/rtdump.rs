@@ -8,9 +8,12 @@
 /// [in_L,in_R,out_L,out_R] 平面数据（f32 小端，4 值/帧）。
 pub(crate) fn rt_dump_open(sample_rate: u32) -> Option<(std::path::PathBuf, Vec<f32>, usize)> {
     use windows::Win32::System::Registry::HKEY_LOCAL_MACHINE;
-    let secs = crate::sys::registry::RegKey::open(HKEY_LOCAL_MACHINE, r"SOFTWARE\VxAPO")
-        .and_then(|k| k.read_dword_value("RtDumpSecs"))
-        .unwrap_or(0) as usize;
+    let secs = crate::sys::registry::RegKey::open(
+        HKEY_LOCAL_MACHINE,
+        crate::sys::reg_paths::VXAPO_REG_ROOT,
+    )
+    .and_then(|k| k.read_dword_value("RtDumpSecs"))
+    .unwrap_or(0) as usize;
     if secs == 0 {
         return None;
     }
