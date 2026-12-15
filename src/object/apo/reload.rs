@@ -348,3 +348,6 @@ impl Drop for ReloadingClear<'_> {
         guard.reloading = false;
     }
 }
+
+#[cfg(test)]
+mod tests;
