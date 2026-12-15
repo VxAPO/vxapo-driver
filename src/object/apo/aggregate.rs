@@ -19,6 +19,7 @@ mod create;
 mod vtable;
 
 pub use create::{create_aggregate, release_aggregate};
+pub use vtable::NApo;
 
 /// 聚合实例生命周期计数（诊断）：`create_aggregate` 成功 +1，
 /// `na_release` 归零析构 -1。用于验证“audiodg 实例是否泄漏”

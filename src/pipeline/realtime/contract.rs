@@ -1,6 +1,6 @@
 //! pipeline/realtime/contract.rs — 实时安全（RT-safety）契约
 //!
-//! 生产路径的接入点：`object/apo/process.rs::apo_process`（RT 线程入口，创建
+//! 生产路径的接入点：`object/apo/process/state.rs::apo_process`（RT 线程入口，创建
 //! `RtGuard`）与热重载线程的 `hot_reload_impl`（用 `rt_require_non_rt!` 断言
 //! 自己不在 RT 上下文）。二者是**不同线程**并发运行，因此本模块的上下文状态
 //! 必须是 **thread-local** 而非全局：全局标志会被 RT 线程置位，让并发的非 RT

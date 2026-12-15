@@ -21,7 +21,7 @@ pub(crate) fn disable() -> Result<()> {
 
 /// 检查第三方 APO 是否可加载（只读，不写注册表）。
 ///
-/// 由 object/apo/process.rs LockForProcess 调用。audiodg 以 LocalService 运行，
+/// 由 object/apo/process/lock.rs 的 LockForProcess 调用。audiodg 以 LocalService 运行，
 /// 无 HKLM 写权限；`DisableProtectedAudioDG` 由管理员安装流程写入。运行期读到
 /// 未启用或读取失败时只记录告警与诊断日志，不阻断锁定。
 pub(crate) fn ensure_can_load() {

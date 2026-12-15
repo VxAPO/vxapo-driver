@@ -28,7 +28,7 @@ COM/APO 约定而不绕开它们。** 本节只列做法与可核验位置。
 | 用 windows-rs 类型化绑定代替手写 COM 样板 | APO 接口取自 windows-rs 0.62 `Win32::Media::Audio::Apo`（含 `*_Impl` traits）；`ClassFactory` 由 `#[implement]` 生成 vtable 与引用计数 | `object/factory.rs` |
 | `unsafe` 收敛在 FFI 边界并逐处注明 | 515 处 / 43 个文件（大头在 `aggregate/vtable.rs`、`audiodg/service.rs`、`dll_exports.rs`、`factory.rs`、`process/rt_process.rs`），配 412 处 `// SAFETY:` 说明；唯一手写 vtable 偏移在 COM 聚合外壳（引擎要求多接口固定 offset 布局），该处注明布局依据 | `src/`（搜索 `unsafe`）、`object/apo/aggregate.rs` |
 | 实时约束写进类型系统 | `unsafe trait RtSafe` 约束实时可达方法（经 `Filter::process` 与 `Chain::process` 到达）无分配、无锁、无 I/O、无 panic，`Filter` trait 以它为界，`Chain` 与内置滤波器均实现；`RtCopy` 约束值语义类型；`RealtimeContext` 为零尺寸编译期见证，RT 入口创建 `RtGuard` 建立 RT 上下文；发布构建 `panic = "abort"`；链上零分配 | `pipeline/realtime/`、`pipeline/chain.rs` |
-| 以测试与告警作为回归基线 | **580** 个测试通过（1 ignored 为真机用例）；release 下 570 passed / 1 ignored；`cargo build` 与 `cargo build --tests` 均 0 告警；`cargo clippy --all-targets -- -D warnings` 退出码 0 | `cargo test`、`cargo test --release`、`cargo build --tests`、`cargo clippy` |
+| 以测试与告警作为回归基线 | **583** 个测试通过（1 ignored 为真机用例）；release 下 573 passed / 1 ignored；`cargo build` 与 `cargo build --tests` 均 0 告警；`cargo clippy --all-targets -- -D warnings` 退出码 0 | `cargo test`、`cargo test --release`、`cargo build --tests`、`cargo clippy` |
 
 ## 2 · 与 Equalizer APO 的差异
 
@@ -181,7 +181,7 @@ App / CLI / Driver 共享同一份配置契约，三者的行为必须一致：
 测试规模与运行方式：
 
 ```bash
-cargo test              # 580 passed（1 ignored）；release：570 passed（1 ignored）
+cargo test              # 583 passed（1 ignored）；release：573 passed（1 ignored）
 cargo build --tests     # 构建测试目标（预期 0 告警）
 cargo clippy --all-targets -- -D warnings   # 预期退出码 0
 ```
@@ -274,7 +274,7 @@ them.** This section lists the practices and where each can be checked.
 | Typed windows-rs bindings instead of hand-written COM plumbing | APO interfaces from windows-rs 0.62 `Win32::Media::Audio::Apo` (incl. `*_Impl` traits); `ClassFactory` uses `#[implement]` for vtables and reference counting | `object/factory.rs` |
 | `unsafe` confined to the FFI boundary, documented per site | 515 occurrences / 43 files (mostly `aggregate/vtable.rs`, `audiodg/service.rs`, `dll_exports.rs`, `factory.rs`, `process/rt_process.rs`) with 412 `// SAFETY:` notes; the only hand-written vtable offsets are in the COM aggregate shell (the engine requires fixed multi-interface offsets there), with the layout rationale documented on site | `src/` (search `unsafe`), `object/apo/aggregate.rs` |
 | Real-time constraints encoded in the type system | `unsafe trait RtSafe` constrains RT-reachable methods (reached through `Filter::process` and `Chain::process`) to no allocation, no locking, no I/O and no panics; the `Filter` trait is bounded by it, and `Chain` plus every built-in filter implement it. `RtCopy` constrains value types; `RealtimeContext` is a zero-sized compile-time witness and the RT entry creates `RtGuard` to mark RT context; release builds use `panic = "abort"`; zero-allocation chain | `pipeline/realtime/`, `pipeline/chain.rs` |
-| Tests and warning-free builds as the regression baseline | **580** tests pass (1 ignored, hardware-dependent); release: 570 passed / 1 ignored; `cargo build` and `cargo build --tests` report zero warnings; `cargo clippy --all-targets -- -D warnings` exits 0 | `cargo test`, `cargo test --release`, `cargo build --tests`, `cargo clippy` |
+| Tests and warning-free builds as the regression baseline | **583** tests pass (1 ignored, hardware-dependent); release: 573 passed / 1 ignored; `cargo build` and `cargo build --tests` report zero warnings; `cargo clippy --all-targets -- -D warnings` exits 0 | `cargo test`, `cargo test --release`, `cargo build --tests`, `cargo clippy` |
 
 ## 2 · Differences from Equalizer APO
 
@@ -457,7 +457,7 @@ App, CLI and Driver share one configuration contract and must stay consistent:
 Scale and invocation:
 
 ```bash
-cargo test              # 580 passed (1 ignored); release: 570 passed (1 ignored)
+cargo test              # 583 passed (1 ignored); release: 573 passed (1 ignored)
 cargo build --tests     # build test targets (expect zero warnings)
 cargo clippy --all-targets -- -D warnings   # expect exit 0
 ```

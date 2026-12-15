@@ -60,7 +60,8 @@ pub fn raised_cosine(counter: u32, length: u32) -> f32 {
 /// - `transition` 为 `None` 或已结束（`advance()` 返回 `None`）时按 1.0 处理。
 /// - `old` 为 `None` 表示旧链输出不可用，旧链分量按 0.0 参与混合。
 ///
-/// 缓冲按交织布局 `[frame * out_channels + channel]` 排列。
+/// 缓冲按交织布局 `[frame * out_channels + channel]` 排列。调用方需保证
+/// `out`、`new`（以及 `old` 为 `Some` 时）长度覆盖 `frames * out_channels`。
 ///
 /// # 参数
 ///
@@ -82,6 +83,10 @@ pub(crate) fn mix_interleaved_frame(
     out_channels: usize,
     transition: &mut Option<SmoothingProvider>,
 ) {
+    let n = frames * out_channels;
+    let out = &mut out[..n];
+    let new = &new[..n];
+    let old = old.map(|buf| &buf[..n]);
     for f in 0..frames {
         let factor = transition
             .as_mut()
@@ -91,11 +96,8 @@ pub(crate) fn mix_interleaved_frame(
         let base = f * out_channels;
         for c in 0..out_channels {
             let idx = base + c;
-            let old_v = old.and_then(|buf| buf.get(idx)).copied().unwrap_or(0.0);
-            let new_v = new.get(idx).copied().unwrap_or(0.0);
-            if let Some(slot) = out.get_mut(idx) {
-                *slot = old_v * inv_factor + new_v * factor;
-            }
+            let old_v = old.map_or(0.0, |buf| buf[idx]);
+            out[idx] = old_v * inv_factor + new[idx] * factor;
         }
     }
 }
@@ -112,7 +114,8 @@ pub(crate) fn mix_interleaved_frame(
 /// Idle → (nextConfig 到达) → Smoothing → (过渡完成) → Idle
 /// ```
 ///
-/// `object/apo/process.rs` 在每帧处理时调用 `advance` 获取当前混合因子。
+/// `object/apo/process/rt_process.rs` 混合路径通过 `mix_interleaved_frame`
+/// 每帧调用 `advance` 获取当前混合因子。
 pub struct SmoothingProvider {
     /// 过渡总帧数。
     length: u32,
@@ -136,7 +139,7 @@ impl SmoothingProvider {
 
     /// 开始过渡。
     ///
-    /// 由 `object/apo/process.rs` 在检测到新配置可用时调用。
+    /// 由 `object/apo/reload.rs` 在检测到新配置可用时调用。
     pub fn begin(&mut self) {
         self.counter = 0;
         self.active = true;
@@ -440,6 +443,41 @@ mod tests {
         let sp = transition.as_ref().unwrap();
         assert_eq!(sp.counter(), 5);
         assert!(!sp.is_active());
+    }
+
+    #[test]
+    fn mix_interleaved_inactive_transition_uses_new() {
+        let old = [1.0f32, 2.0, 3.0, 4.0];
+        let new = [10.0f32, 20.0, 30.0, 40.0];
+        let mut out = [0.0f32; 4];
+        // 未 begin 的过渡处于 inactive：advance() 返回 None，按 factor=1.0 输出新链。
+        let mut transition = Some(SmoothingProvider::new(100));
+
+        mix_interleaved_frame(&mut out, Some(&old), &new, 1, 4, &mut transition);
+        assert_eq!(out, new);
+        assert_eq!(transition.as_ref().unwrap().counter(), 0);
+    }
+
+    #[test]
+    fn mix_interleaved_zero_frames_leaves_transition_untouched() {
+        let mut out: [f32; 0] = [];
+        let mut transition = transition_at(0, 100);
+
+        mix_interleaved_frame(&mut out, None, &[], 0, 2, &mut transition);
+        let sp = transition.as_ref().unwrap();
+        assert_eq!(sp.counter(), 0);
+        assert!(sp.is_active());
+    }
+
+    #[test]
+    fn mix_interleaved_zero_channels_advances_without_writing() {
+        let mut out: [f32; 0] = [];
+        let mut transition = transition_at(0, 100);
+
+        mix_interleaved_frame(&mut out, None, &[], 2, 0, &mut transition);
+        let sp = transition.as_ref().unwrap();
+        assert_eq!(sp.counter(), 2);
+        assert!(sp.is_active());
     }
 
     // ── SmoothingProvider ───────────────────────────────────────────────────

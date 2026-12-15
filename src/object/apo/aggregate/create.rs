@@ -10,9 +10,10 @@ use crate::sys::com::apo_interfaces::{
 use crate::sys::com::prelude::{GUID, IUnknown};
 
 use super::AGG_CREATED;
+use super::NApo;
 use super::vtable::{
-    IAPO_ASE_VTBL, IAPO_CFG_VTBL, IAPO_RT_VTBL, IAPO_VTBL, NApo, ND_UNKNOWN_VTBL, OFF_ND_UNKNOWN,
-    QiFn, RefFn, na_release,
+    IAPO_ASE_VTBL, IAPO_CFG_VTBL, IAPO_RT_VTBL, IAPO_VTBL, ND_UNKNOWN_VTBL, OFF_ND_UNKNOWN, QiFn,
+    RefFn, na_release,
 };
 
 // ── 创建入口 ────────────────────────────────────────────────────
