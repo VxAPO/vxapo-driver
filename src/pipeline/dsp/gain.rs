@@ -131,6 +131,12 @@ impl Filter for GainFilter {
     }
 
     fn process(&mut self, samples: &mut [Vec<f32>], frame_count: usize) {
+        // 多通道缓冲不等长时按最短通道截断，逐通道写入不越界。
+        let frame_count = crate::pipeline::dsp::filter::effective_frame_count(
+            samples,
+            &self.channel_indices,
+            frame_count,
+        );
         // 稳态快路径：增益恒定时按通道连续扫描（可自动向量化）；
         // 帧主序跨通道步进无法向量化，且逐帧重复 `!=` 判断与 get_mut 边界检查。
         // unity 增益直接跳过整个缓冲遍历（唯一数值差异：DAZ 下 ×1.0 会把

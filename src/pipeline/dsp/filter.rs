@@ -81,6 +81,25 @@ pub trait Filter: Send + Sync + std::fmt::Debug {
     fn reset(&mut self) {}
 }
 
+/// 按通道槽位与 `frame_count` 取实际可处理帧数：所有目标通道缓冲长度的最小值。
+///
+/// 多通道滤波器的 `process` 入口用它截断 `frame_count`，通道缓冲不等长时不会越界。
+/// 目标槽位越出 `samples` 时返回 0（调用方直接跳过处理）。
+pub(crate) fn effective_frame_count(
+    samples: &[Vec<f32>],
+    channel_indices: &[usize],
+    frame_count: usize,
+) -> usize {
+    let mut frames = frame_count;
+    for &slot in channel_indices {
+        let Some(buf) = samples.get(slot) else {
+            return 0;
+        };
+        frames = frames.min(buf.len());
+    }
+    frames
+}
+
 // ══════════════════════════════════════════════════════════════════════════════
 // PassthroughFilter
 // ══════════════════════════════════════════════════════════════════════════════
@@ -273,5 +292,40 @@ mod tests {
     #[test]
     fn filter_is_object_safe_v62() {
         let _boxed: Box<dyn Filter> = Box::new(PassthroughFilter);
+    }
+
+    /// 多通道缓冲不等长时按最短通道截断，`samples[0].len()=64, samples[1].len()=32`
+    /// 下各滤波器均不 panic。
+    #[test]
+    fn filters_clamp_frame_count_to_shortest_channel() {
+        use crate::pipeline::dsp::aural::AuralEnhancerFilter;
+        use crate::pipeline::dsp::biquad::{BiquadStructure, BiquadType, compute_coeffs};
+        use crate::pipeline::dsp::compressor::CompressorFilter;
+        use crate::pipeline::dsp::gain::GainFilter;
+        use crate::pipeline::dsp::loudness::LoudnessFilter;
+        use crate::pipeline::dsp::reverb::ReverbFilter;
+        use crate::pipeline::dsp::wide::WideFilter;
+
+        let names = vec!["L".to_string(), "R".to_string()];
+        let coeffs = compute_coeffs(BiquadType::Peaking, 1000.0, 6.0, 1.0, 48000);
+        let mut filters: Vec<Box<dyn Filter>> = vec![
+            Box::new(GainFilter::new(3.0)),
+            Box::new(crate::pipeline::dsp::biquad::BiquadFilter::new(
+                coeffs,
+                BiquadStructure::DirectFormIITransposed,
+            )),
+            Box::new(AuralEnhancerFilter::new(Default::default())),
+            Box::new(CompressorFilter::new(Default::default())),
+            Box::new(ReverbFilter::new(Default::default())),
+            Box::new(WideFilter::new(Default::default())),
+            Box::new(LoudnessFilter::new(40.0, 80.0)),
+        ];
+        for f in filters.iter_mut() {
+            f.set_channel_indices(&[0, 1]);
+            f.initialize(48000, &names);
+            let mut samples = vec![vec![0.25f32; 64], vec![0.25f32; 32]];
+            f.process(&mut samples, 64);
+            assert!(samples.iter().all(|ch| ch.iter().all(|v| v.is_finite())));
+        }
     }
 }

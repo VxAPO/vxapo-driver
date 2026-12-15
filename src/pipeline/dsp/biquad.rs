@@ -613,6 +613,12 @@ impl Filter for BiquadFilter {
 
     fn process(&mut self, samples: &mut [Vec<f32>], frame_count: usize) {
         let num_ch = self.num_channels.min(self.channel_indices.len());
+        // 多通道缓冲不等长时按最短通道截断，逐通道写入不越界。
+        let frame_count = crate::pipeline::dsp::filter::effective_frame_count(
+            samples,
+            &self.channel_indices[..num_ch],
+            frame_count,
+        );
 
         match self.structure {
             BiquadStructure::DirectFormI => {

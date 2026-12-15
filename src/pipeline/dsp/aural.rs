@@ -135,6 +135,12 @@ impl Filter for AuralEnhancerFilter {
         if n == 0 {
             return;
         }
+        // 多通道缓冲不等长时按最短通道截断，逐帧读取不越界。
+        let frame_count = crate::pipeline::dsp::filter::effective_frame_count(
+            samples,
+            &self.channel_indices[..n],
+            frame_count,
+        );
         let drive = self.params.drive;
         let odd = self.params.odd;
         let even = self.params.even;

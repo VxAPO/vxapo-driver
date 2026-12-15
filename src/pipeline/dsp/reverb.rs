@@ -585,7 +585,11 @@ impl Filter for ReverbFilter {
             return;
         }
         let p = self.params;
-        let frame_count = frame_count.min(samples[l].len());
+        let frame_count = if stereo {
+            crate::pipeline::dsp::filter::effective_frame_count(samples, &[l, r], frame_count)
+        } else {
+            crate::pipeline::dsp::filter::effective_frame_count(samples, &[l], frame_count)
+        };
         let pre_delay = self.pre_delay_samples;
         let loop_gain = self.loop_gain;
 

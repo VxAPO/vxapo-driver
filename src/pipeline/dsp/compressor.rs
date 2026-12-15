@@ -210,7 +210,12 @@ impl Filter for CompressorFilter {
         if first >= samples.len() {
             return;
         }
-        let frame_count = frame_count.min(samples[first].len());
+        // 多通道缓冲不等长时按最短通道截断，逐帧读取不越界。
+        let frame_count = crate::pipeline::dsp::filter::effective_frame_count(
+            samples,
+            &self.channel_indices,
+            frame_count,
+        );
         let threshold = self.params.threshold_db.clamp(-48.0, 0.0);
         let ratio = self.params.ratio.clamp(1.0, 20.0);
         let lift = self.params.lift.clamp(0.0, 1.0);
