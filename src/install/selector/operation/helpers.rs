@@ -252,8 +252,8 @@ pub(super) fn split_hklm_path(
 /// `register_apo_with_path`，补写/覆盖 `AudioEngine\AudioProcessingObjects` 完整字段。
 /// 无绑定（从未 regsvr32）时跳过：CLI 安装前会自动注册，DllRegisterServer 也可单独做。
 pub(super) fn refresh_global_registration() -> Result<()> {
-    let clsid_str = guid_to_string(&CLSID_VXAPO_PRE_MIX);
-    let binding = format!(r"CLSID\{}\InprocServer32", clsid_str);
+    let binding =
+        crate::sys::reg_paths::clsid_inproc_server_path(&guid_to_string(&CLSID_VXAPO_PRE_MIX));
     let dll_path = RegKey::open(HKEY_CLASSES_ROOT, &binding)
         .and_then(|k| k.read_sz_value(""))
         .ok()

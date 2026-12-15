@@ -319,11 +319,11 @@ impl ClsidEntry {
         format!("CLSID\\{}", self.clsid_str)
     }
     pub fn inproc_server_path(&self) -> String {
-        format!("CLSID\\{}\\InprocServer32", self.clsid_str)
+        crate::sys::reg_paths::clsid_inproc_server_path(&self.clsid_str)
     }
     /// AudioEngine APO 注册键：引擎读槽位 CLSID 后查此键取 APO 属性，缺失则静默拒载。
     pub fn audio_engine_path(&self) -> String {
-        format!("AudioEngine\\AudioProcessingObjects\\{}", self.clsid_str)
+        crate::sys::reg_paths::audio_engine_apo_path(&self.clsid_str)
     }
 }
 

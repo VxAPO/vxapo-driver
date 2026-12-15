@@ -61,6 +61,35 @@ pub fn parse_guid_string(s: &str) -> Option<GUID> {
     })
 }
 
+/// 解析快照基线中的 GUID 文本。
+///
+/// 接受 windows-core `Debug` 形态（无花括号，如 `EACD2258-FCAC-4FF4-B36D-419E924A6D79`）
+/// 与 [`guid_to_string`] 输出形态（带一对花括号），十六进制大小写不敏感。
+/// 两段花括号、缺失或多余花括号、段长不符、非十六进制字符均返回 `None`。
+pub fn parse_snapshot_guid(text: &str) -> Option<GUID> {
+    let inner = if let Some(stripped) = text.strip_prefix('{') {
+        stripped.strip_suffix('}')?
+    } else {
+        text
+    };
+    if inner.contains(['{', '}']) {
+        return None;
+    }
+    let parts: Vec<&str> = inner.split('-').collect();
+    if parts.len() != 5 {
+        return None;
+    }
+    let widths = [8usize, 4, 4, 4, 12];
+    if parts
+        .iter()
+        .zip(widths)
+        .any(|(part, width)| part.len() != width || !part.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return None;
+    }
+    parse_guid_string(&format!("{{{inner}}}"))
+}
+
 /// 单个 ASCII hex 字符 → 数值（0-15）。
 fn hex_val(c: u8) -> Option<u8> {
     match c {
@@ -135,5 +164,62 @@ mod tests {
         assert!(parse_guid_string("{GGGGGGGG-9ABC-DEF0-0123-456789ABCDEF}").is_none());
         assert!(parse_guid_string("{12345678-9ABC-DEF0-0123-456789ABCDEZ}").is_none());
         assert!(parse_guid_string("{12345678-9ABC-DEF0-0123-45_789ABCDEF}").is_none());
+    }
+
+    const SNAPSHOT_DEBUG: &str = "EACD2258-FCAC-4FF4-B36D-419E924A6D79";
+    const SNAPSHOT_BRACED: &str = "{EACD2258-FCAC-4FF4-B36D-419E924A6D79}";
+
+    #[test]
+    fn parse_snapshot_guid_accepts_debug_and_braced_forms() {
+        let debug = parse_snapshot_guid(SNAPSHOT_DEBUG).expect("Debug 形态应可解析");
+        let braced = parse_snapshot_guid(SNAPSHOT_BRACED).expect("花括号形态应可解析");
+        assert_eq!(debug, braced);
+        assert_eq!(debug, parse_guid_string(SNAPSHOT_BRACED).unwrap());
+        assert_eq!(debug.data1, 0xEACD_2258);
+        assert_eq!(
+            debug.data4,
+            [0xB3, 0x6D, 0x41, 0x9E, 0x92, 0x4A, 0x6D, 0x79]
+        );
+    }
+
+    #[test]
+    fn parse_snapshot_guid_is_case_insensitive() {
+        let upper = parse_snapshot_guid(SNAPSHOT_DEBUG).unwrap();
+        let lower = parse_snapshot_guid(&SNAPSHOT_DEBUG.to_ascii_lowercase()).unwrap();
+        let mixed = parse_snapshot_guid("{eacD2258-fcac-4FF4-b36d-419e924a6D79}").unwrap();
+        assert_eq!(upper, lower);
+        assert_eq!(upper, mixed);
+        assert_eq!(
+            crate::sys::com::prelude::guid_to_string(&upper),
+            SNAPSHOT_BRACED
+        );
+    }
+
+    #[test]
+    fn parse_snapshot_guid_rejects_other_formats() {
+        let rejected = [
+            "",
+            "(NoKey)",
+            "(NoValue)",
+            "EACD2258-FCAC-4FF4-B36D-419E924A6D7",
+            "EACD2258-FCAC-4FF4-B36D-419E924A6D790",
+            "EACD2258FCAC4FF4B36D419E924A6D79",
+            "{{EACD2258-FCAC-4FF4-B36D-419E924A6D79}}",
+            "{EACD2258-FCAC-4FF4-B36D-419E924A6D79",
+            "EACD2258-FCAC-4FF4-B36D-419E924A6D79}",
+            "{EACD2258-FCAC-4FF4-B36D-419E924A6D79} ",
+            " EACD2258-FCAC-4FF4-B36D-419E924A6D79",
+            "EACD2258-FCAC-4FF4-B36D-419E924A6D7G",
+            "EACD2258-FCAC-4FF4-B36D-419E924A6D7_",
+            "EACD2258-FCAC-4FF4-B36D_419E924A6D79",
+            "EACD2258-FCAC-4FF4-8B36D-419E924A6D79",
+            "EACD2258-FCAC-4FF4-B36D-419E924A-6D79",
+        ];
+        for text in rejected {
+            assert!(
+                parse_snapshot_guid(text).is_none(),
+                "快照 GUID 解析应拒绝：{text:?}"
+            );
+        }
     }
 }

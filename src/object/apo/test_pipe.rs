@@ -17,12 +17,8 @@ use windows::Win32::Storage::FileSystem::{
 use windows::Win32::System::Registry::HKEY_LOCAL_MACHINE;
 use windows::core::HSTRING;
 
+use crate::sys::reg_paths::{DEVICE_TEST_PIPE_VALUE, VXAPO_REG_ROOT};
 use crate::sys::registry::RegKey;
-
-/// 验证管道名所在全局键：HKLM\SOFTWARE\VxAPO。
-const ROOT: &str = r"SOFTWARE\VxAPO";
-/// 管道名值（CLI 写入、验证后删除）。
-const VALUE_NAME: &str = "DeviceTestPipeName";
 
 /// 上报阶段消息（best-effort，失败静默）。
 pub(crate) fn notify(device_guid: &str, stage: &str, phase: &str) {
@@ -100,8 +96,10 @@ fn open_pipe(path: &str) -> (HANDLE, i32) {
 
 /// 读取验证管道名（值不存在 / 为空 → None）。
 fn read_pipe_name() -> Option<String> {
-    let key = RegKey::open(HKEY_LOCAL_MACHINE, ROOT).ok()?;
-    key.read_sz_value(VALUE_NAME).ok().filter(|s| !s.is_empty())
+    let key = RegKey::open(HKEY_LOCAL_MACHINE, VXAPO_REG_ROOT).ok()?;
+    key.read_sz_value(DEVICE_TEST_PIPE_VALUE)
+        .ok()
+        .filter(|s| !s.is_empty())
 }
 
 /// 已确认失效的管道名（本进程缓存；audiodg 重启即清空）。
