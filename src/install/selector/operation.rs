@@ -79,8 +79,10 @@ impl InstallConfig {
 mod capx;
 mod execute;
 mod helpers;
+mod restore;
 
 pub use execute::{install_endpoint, migrate_install, uninstall_endpoint, write_install_config};
+pub use restore::{RestoreReport, restore_snapshot_baseline};
 
 #[cfg(test)]
 mod tests;

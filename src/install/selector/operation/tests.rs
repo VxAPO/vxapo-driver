@@ -1,5 +1,6 @@
 use super::execute::*;
 use super::helpers::{delete_processing_modes, ensure_fx_properties_at, record_value_backup};
+use super::restore::restore_slots_at;
 use super::*;
 
 #[test]
@@ -324,4 +325,335 @@ fn delete_processing_modes_removes_installed_pids_only() {
     );
     drop(key);
     let _ = crate::sys::registry::delete_tree(HKEY_CURRENT_USER, TEST_ROOT);
+}
+
+// ══════════════════════════════════════════════════════════════════════════════
+// 快照基线槽位恢复（HKCU 临时键）
+// ══════════════════════════════════════════════════════════════════════════════
+
+const SNAPSHOT_TEST_EAPO_PRE: &str = "{EACD2258-FCAC-4FF4-B36D-419E924A6D79}";
+const SNAPSHOT_TEST_THIRD_PARTY: &str = "{11223344-5566-7788-99AA-BBCCDDEEFF00}";
+
+fn snapshot_test_root(label: &str) -> String {
+    format!(
+        "SOFTWARE\\VxAPO_Test_SnapshotRestore_{label}_{}",
+        std::process::id()
+    )
+}
+
+fn parse_snapshot_test_guid(text: &str) -> GUID {
+    crate::utils::guid::parse_snapshot_guid(text).expect("测试 GUID 文本应可解析")
+}
+
+fn snapshot_test_slot(fx: &RegKey, slot: ApoSlot) -> Option<String> {
+    fx.read_sz(&slot.value_name())
+}
+
+#[test]
+fn restore_writes_baseline_guid_into_empty_slot_and_classifies_others() {
+    use windows::Win32::System::Registry::HKEY_CURRENT_USER;
+
+    const LABEL: &str = "Classify";
+    let root_path = snapshot_test_root(LABEL);
+    let _ = crate::sys::registry::delete_tree(HKEY_CURRENT_USER, &root_path);
+    let fx = RegKey::create(HKEY_CURRENT_USER, &root_path).unwrap();
+    // 槽位 1 已是与基线相等的 GUID（带花括号规范形）；槽位 3 被其他第三方占用。
+    fx.write_sz(&ApoSlot::Gfx.value_name(), SNAPSHOT_TEST_EAPO_PRE)
+        .unwrap();
+    fx.write_sz(&ApoSlot::Mfx.value_name(), SNAPSHOT_TEST_THIRD_PARTY)
+        .unwrap();
+    // 非槽位值不受恢复流程影响。
+    fx.write_sz("keep", "value").unwrap();
+
+    let eapo = parse_snapshot_test_guid(SNAPSHOT_TEST_EAPO_PRE);
+    let baseline = [
+        SlotValue::Guid(eapo),
+        SlotValue::Guid(eapo),
+        SlotValue::Guid(CLSID_VXAPO_PRE_MIX),
+        SlotValue::Guid(eapo),
+        SlotValue::NoKey,
+    ];
+    let mut tx = Transaction::new();
+    let report = restore_slots_at(HKEY_CURRENT_USER, Some(&fx), &root_path, &baseline, &mut tx)
+        .expect("空槽位写回应成功");
+    tx.commit();
+
+    assert_eq!(report.restored_slots, vec![ApoSlot::Lfx.value_name()]);
+    assert_eq!(report.empty_slots, vec![ApoSlot::Efx.value_name()]);
+    // 槽位 1 已满足，不写入任何列表。
+    assert!(!report.restored_slots.contains(&ApoSlot::Gfx.value_name()));
+    assert!(!report.empty_slots.contains(&ApoSlot::Gfx.value_name()));
+    assert!(
+        !report
+            .skipped_slots
+            .iter()
+            .any(|(name, _)| name == &ApoSlot::Gfx.value_name()),
+        "当前值等于基线的槽位视为已满足"
+    );
+    // 槽位 2 基线为 VxAPO CLSID：跳过并提示 install。
+    let sfx_reason = report
+        .skipped_slots
+        .iter()
+        .find(|(name, _)| name == &ApoSlot::Sfx.value_name())
+        .map(|(_, reason)| reason.as_str())
+        .expect("VxAPO 基线槽位应记入 skipped_slots");
+    assert!(sfx_reason.contains("VxAPO"), "{sfx_reason}");
+    assert!(sfx_reason.contains("install"), "{sfx_reason}");
+    // 槽位 3 基线第三方但当前被另一第三方占用：跳过且原因含当前值。
+    let mfx_reason = report
+        .skipped_slots
+        .iter()
+        .find(|(name, _)| name == &ApoSlot::Mfx.value_name())
+        .map(|(_, reason)| reason.as_str())
+        .expect("第三方冲突槽位应记入 skipped_slots");
+    assert!(
+        mfx_reason.contains(SNAPSHOT_TEST_THIRD_PARTY),
+        "{mfx_reason}"
+    );
+
+    // 空槽位写入 REG_SZ 规范形（带花括号）。
+    let after = RegKey::open(HKEY_CURRENT_USER, &root_path).unwrap();
+    match after.read_value(&ApoSlot::Lfx.value_name()).unwrap() {
+        RegValue::Sz(text) => assert_eq!(text, SNAPSHOT_TEST_EAPO_PRE),
+        other => panic!("恢复槽位应为 REG_SZ：{other:?}"),
+    }
+    assert_eq!(
+        snapshot_test_slot(&after, ApoSlot::Gfx).as_deref(),
+        Some(SNAPSHOT_TEST_EAPO_PRE)
+    );
+    assert_eq!(
+        snapshot_test_slot(&after, ApoSlot::Sfx),
+        None,
+        "VxAPO 基线槽位保持为空"
+    );
+    assert_eq!(
+        snapshot_test_slot(&after, ApoSlot::Mfx).as_deref(),
+        Some(SNAPSHOT_TEST_THIRD_PARTY),
+        "第三方占用保持原值"
+    );
+    assert_eq!(
+        snapshot_test_slot(&after, ApoSlot::Efx),
+        None,
+        "空白基线不写入值"
+    );
+    assert_eq!(after.read_sz("keep").as_deref(), Some("value"));
+    drop(after);
+    drop(fx);
+    let _ = crate::sys::registry::delete_tree(HKEY_CURRENT_USER, &root_path);
+}
+
+#[test]
+fn restore_skips_slot_taken_by_other_apo() {
+    use windows::Win32::System::Registry::HKEY_CURRENT_USER;
+
+    const LABEL: &str = "Conflict";
+    let root_path = snapshot_test_root(LABEL);
+    let _ = crate::sys::registry::delete_tree(HKEY_CURRENT_USER, &root_path);
+    let fx = RegKey::create(HKEY_CURRENT_USER, &root_path).unwrap();
+    fx.write_sz(&ApoSlot::Sfx.value_name(), SNAPSHOT_TEST_THIRD_PARTY)
+        .unwrap();
+    let baseline = [
+        SlotValue::NoValue,
+        SlotValue::NoValue,
+        SlotValue::Guid(parse_snapshot_test_guid(SNAPSHOT_TEST_EAPO_PRE)),
+        SlotValue::NoValue,
+        SlotValue::NoValue,
+    ];
+    let mut tx = Transaction::new();
+    let report =
+        restore_slots_at(HKEY_CURRENT_USER, Some(&fx), &root_path, &baseline, &mut tx).unwrap();
+    tx.commit();
+
+    assert!(report.restored_slots.is_empty());
+    let reason = report
+        .skipped_slots
+        .iter()
+        .find(|(name, _)| name == &ApoSlot::Sfx.value_name())
+        .map(|(_, reason)| reason.as_str())
+        .expect("冲突槽位应记入 skipped_slots");
+    assert!(reason.contains(SNAPSHOT_TEST_THIRD_PARTY), "{reason}");
+    assert_eq!(
+        snapshot_test_slot(&fx, ApoSlot::Sfx).as_deref(),
+        Some(SNAPSHOT_TEST_THIRD_PARTY),
+        "第三方占用的槽位保持原值"
+    );
+    drop(fx);
+    let _ = crate::sys::registry::delete_tree(HKEY_CURRENT_USER, &root_path);
+}
+
+#[test]
+fn restore_skips_vxapo_baseline_guid() {
+    use windows::Win32::System::Registry::HKEY_CURRENT_USER;
+
+    const LABEL: &str = "VxBaseline";
+    let root_path = snapshot_test_root(LABEL);
+    let _ = crate::sys::registry::delete_tree(HKEY_CURRENT_USER, &root_path);
+    let fx = RegKey::create(HKEY_CURRENT_USER, &root_path).unwrap();
+    let baseline = [
+        SlotValue::Guid(CLSID_VXAPO_PRE_MIX),
+        SlotValue::Guid(CLSID_VXAPO_POST_MIX),
+        SlotValue::Guid(CLSID_VXAPO_PRE_MIX),
+        SlotValue::Guid(CLSID_VXAPO_POST_MIX),
+        SlotValue::Guid(CLSID_VXAPO_POST_MIX),
+    ];
+    let mut tx = Transaction::new();
+    let report =
+        restore_slots_at(HKEY_CURRENT_USER, Some(&fx), &root_path, &baseline, &mut tx).unwrap();
+    tx.commit();
+
+    assert!(report.restored_slots.is_empty());
+    assert!(report.empty_slots.is_empty());
+    assert_eq!(report.skipped_slots.len(), 5);
+    for (name, reason) in &report.skipped_slots {
+        assert!(reason.contains("VxAPO"), "{name}: {reason}");
+        assert!(reason.contains("install"), "{name}: {reason}");
+    }
+    for slot in ApoSlot::ALL {
+        assert!(
+            snapshot_test_slot(&fx, slot).is_none(),
+            "VxAPO 基线不得写入槽位 {}",
+            slot.value_name()
+        );
+    }
+    drop(fx);
+    let _ = crate::sys::registry::delete_tree(HKEY_CURRENT_USER, &root_path);
+}
+
+#[test]
+fn restore_empty_baseline_does_not_delete_third_party() {
+    use windows::Win32::System::Registry::HKEY_CURRENT_USER;
+
+    const LABEL: &str = "EmptyBaseline";
+    let root_path = snapshot_test_root(LABEL);
+    let _ = crate::sys::registry::delete_tree(HKEY_CURRENT_USER, &root_path);
+    let fx = RegKey::create(HKEY_CURRENT_USER, &root_path).unwrap();
+    fx.write_sz(&ApoSlot::Lfx.value_name(), SNAPSHOT_TEST_THIRD_PARTY)
+        .unwrap();
+    fx.write_sz(&ApoSlot::Mfx.value_name(), SNAPSHOT_TEST_THIRD_PARTY)
+        .unwrap();
+    let baseline = [SlotValue::NoValue; 5];
+    let mut tx = Transaction::new();
+    let report =
+        restore_slots_at(HKEY_CURRENT_USER, Some(&fx), &root_path, &baseline, &mut tx).unwrap();
+    tx.commit();
+
+    assert!(report.restored_slots.is_empty());
+    // 空槽位记入 empty_slots；已有第三方的空基线槽位不删除且保留现状。
+    assert_eq!(
+        report.empty_slots,
+        vec![
+            ApoSlot::Gfx.value_name(),
+            ApoSlot::Sfx.value_name(),
+            ApoSlot::Efx.value_name(),
+        ]
+    );
+    assert_eq!(report.skipped_slots.len(), 2);
+    for slot in [ApoSlot::Lfx, ApoSlot::Mfx] {
+        let reason = report
+            .skipped_slots
+            .iter()
+            .find(|(name, _)| name == &slot.value_name())
+            .map(|(_, reason)| reason.as_str())
+            .expect("空基线遇第三方应记入 skipped_slots");
+        assert!(reason.contains(SNAPSHOT_TEST_THIRD_PARTY), "{reason}");
+        assert_eq!(
+            snapshot_test_slot(&fx, slot).as_deref(),
+            Some(SNAPSHOT_TEST_THIRD_PARTY),
+            "空基线不得删除第三方值 {}",
+            slot.value_name()
+        );
+    }
+    drop(fx);
+    let _ = crate::sys::registry::delete_tree(HKEY_CURRENT_USER, &root_path);
+}
+
+#[test]
+fn restore_transaction_drop_rolls_back_written_slots() {
+    use windows::Win32::System::Registry::HKEY_CURRENT_USER;
+
+    const LABEL: &str = "Rollback";
+    let root_path = snapshot_test_root(LABEL);
+    let _ = crate::sys::registry::delete_tree(HKEY_CURRENT_USER, &root_path);
+    let fx = RegKey::create(HKEY_CURRENT_USER, &root_path).unwrap();
+    // 原始值为 REG_BINARY（第三方旧式写入）：回滚必须按原类型恢复。
+    let raw = vec![0xABu8; 16];
+    fx.write_binary(&ApoSlot::Sfx.value_name(), &raw).unwrap();
+    fx.write_sz("keep", "value").unwrap();
+    let eapo = parse_snapshot_test_guid(SNAPSHOT_TEST_EAPO_PRE);
+    let baseline = [
+        SlotValue::Guid(eapo),
+        SlotValue::Guid(eapo),
+        SlotValue::Guid(eapo),
+        SlotValue::Guid(eapo),
+        SlotValue::Guid(eapo),
+    ];
+    let mut tx = Transaction::new();
+    let report =
+        restore_slots_at(HKEY_CURRENT_USER, Some(&fx), &root_path, &baseline, &mut tx).unwrap();
+    assert_eq!(report.restored_slots.len(), 4);
+    assert_eq!(report.skipped_slots.len(), 1);
+    drop(fx);
+    // 未 commit 直接 Drop：本次写入的 4 个槽位回滚到卸载后的空状态。
+    drop(tx);
+
+    let after = RegKey::open(HKEY_CURRENT_USER, &root_path).unwrap();
+    for slot in [ApoSlot::Lfx, ApoSlot::Gfx, ApoSlot::Mfx, ApoSlot::Efx] {
+        assert!(
+            snapshot_test_slot(&after, slot).is_none(),
+            "未提交事务回滚后槽位应为空：{}",
+            slot.value_name()
+        );
+    }
+    match after.read_value(&ApoSlot::Sfx.value_name()).unwrap() {
+        RegValue::Binary(bytes) => assert_eq!(bytes, raw, "被跳过的原槽位保持原二进制值"),
+        other => panic!("第三方原始二进制槽位应保持：{other:?}"),
+    }
+    assert_eq!(after.read_sz("keep").as_deref(), Some("value"));
+    drop(after);
+    let _ = crate::sys::registry::delete_tree(HKEY_CURRENT_USER, &root_path);
+}
+
+#[test]
+fn restore_missing_fx_properties_skips_guid_slots_without_creating_key() {
+    use windows::Win32::System::Registry::HKEY_CURRENT_USER;
+
+    const LABEL: &str = "MissingFx";
+    let root_path = snapshot_test_root(LABEL);
+    let _ = crate::sys::registry::delete_tree(HKEY_CURRENT_USER, &root_path);
+    let eapo = parse_snapshot_test_guid(SNAPSHOT_TEST_EAPO_PRE);
+    let baseline = [
+        SlotValue::Guid(eapo),
+        SlotValue::NoValue,
+        SlotValue::Guid(CLSID_VXAPO_PRE_MIX),
+        SlotValue::NoKey,
+        SlotValue::NoValue,
+    ];
+    let mut tx = Transaction::new();
+    let report = restore_slots_at(HKEY_CURRENT_USER, None, &root_path, &baseline, &mut tx).unwrap();
+    tx.commit();
+
+    assert!(report.restored_slots.is_empty());
+    assert_eq!(
+        report.skipped_slots.len(),
+        1,
+        "缺失键时只有 VxAPO 基线槽位记入 skipped_slots"
+    );
+    assert_eq!(
+        report.skipped_slots[0].0,
+        ApoSlot::Sfx.value_name(),
+        "缺失键时 VxAPO 基线槽位跳过"
+    );
+    assert_eq!(
+        report.empty_slots,
+        vec![
+            ApoSlot::Lfx.value_name(),
+            ApoSlot::Gfx.value_name(),
+            ApoSlot::Mfx.value_name(),
+            ApoSlot::Efx.value_name(),
+        ]
+    );
+    assert!(
+        RegKey::open(HKEY_CURRENT_USER, &root_path).is_err(),
+        "FxProperties 键缺失时不创建新键"
+    );
 }

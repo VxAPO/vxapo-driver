@@ -60,7 +60,8 @@ pub use crate::object::apo::config::device_config_path;
 pub use crate::pipeline::dsp::specs::{EffectParamSpec, EffectSpec, effect_param_specs};
 // install/selector：安装/卸载/迁移编排
 pub use crate::install::selector::operation::{
-    InstallConfig, install_endpoint, migrate_install, uninstall_endpoint, write_install_config,
+    InstallConfig, RestoreReport, install_endpoint, migrate_install, restore_snapshot_baseline,
+    uninstall_endpoint, write_install_config,
 };
 // object：COM 注册与 CLSID
 pub use crate::object::dll_exports::register_apo_with_path;
@@ -69,4 +70,5 @@ pub use crate::object::vx_reg_props::{CLSID_VXAPO_POST_MIX, CLSID_VXAPO_PRE_MIX}
 pub use crate::sys::com::prelude::guid_to_string;
 pub use crate::sys::registry::{RegKey, RegValue};
 // utils：统一错误类型（公开 API 的签名使用）
+pub use crate::utils::guid::parse_snapshot_guid;
 pub use crate::utils::vx_error::VxApoError;
