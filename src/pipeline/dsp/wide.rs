@@ -20,6 +20,7 @@
 use crate::pipeline::dsp::biquad::{BiquadCoeffs, BiquadState, BiquadType, compute_coeffs};
 use crate::pipeline::dsp::filter::Filter;
 use crate::pipeline::dsp::fir::PartitionedFir;
+use crate::pipeline::realtime::contract::RtSafe;
 
 #[derive(Debug, Clone, Copy)]
 pub struct WideParams {
@@ -534,6 +535,10 @@ impl WideFilter {
         }
     }
 }
+
+// SAFETY: process 只使用 initialize 预分配的 FirSplit 延迟线与分块 FFT scratch、
+// 固定数组 ItdDelay 和 biquad 状态；不分配、不取锁、不做 I/O、不 panic。
+unsafe impl RtSafe for WideFilter {}
 
 impl Filter for WideFilter {
     fn initialize(&mut self, sample_rate: u32, channel_names: &[String]) -> Option<Vec<String>> {

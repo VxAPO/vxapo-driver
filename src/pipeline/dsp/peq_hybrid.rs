@@ -16,6 +16,7 @@ use crate::pipeline::dsp::biquad::{BiquadType, compute_coeffs};
 use crate::pipeline::dsp::filter::Filter;
 use crate::pipeline::dsp::fir::PartitionedFir;
 use crate::pipeline::dsp::math::warn_rate_limited;
+use crate::pipeline::realtime::contract::RtSafe;
 
 // ── 参数模型（随实现；聚合见 `dsp::model` 的 re-export）────────────────────
 
@@ -225,6 +226,10 @@ impl HybridPeqFilter {
         n.next_power_of_two().clamp(FIR_MIN_LEN, FIR_MAX_LEN)
     }
 }
+
+// SAFETY: process 只使用 initialize 预分配的 IIR 状态、FIR 延迟线与分块 FFT scratch，
+// 按 channel_indices 读写 samples；SIMD 点积与 FFT 无分配、无锁、无 I/O、不 panic。
+unsafe impl RtSafe for HybridPeqFilter {}
 
 impl Filter for HybridPeqFilter {
     fn initialize(&mut self, sample_rate: u32, channel_names: &[String]) -> Option<Vec<String>> {

@@ -13,22 +13,27 @@ use std::cell::Cell;
 // RtSafe marker trait
 // ══════════════════════════════════════════════════════════════════════════════
 
-/// 标记类型的所有方法满足 RT-safety 约束。
+/// 标记类型的实时可达方法满足 RT-safety 约束。
+///
+/// 实时可达方法指 RT 线程经 `Filter::process` 与 `Chain::process` 到达的方法。
 ///
 /// # Safety
 ///
-/// 实现者必须保证类型的所有 `&self` / `&mut self` 方法：
-/// - 不进行堆分配（包括隐式分配，如 `Vec::clone(）`)
-/// - 不获取任何锁（`Mutex`、`RwLock`、`std::sync::Once`）
+/// 实现者必须保证所有实时可达方法：
+/// - 只进行数值计算与状态更新，所用缓冲与状态在构造或 `initialize` 中预分配
+/// - 只访问自身状态、预分配的只读数据与调用方传入的切片
+/// - 不获取锁（`Mutex`、`RwLock`、`std::sync::Once`）
 /// - 不执行 I/O（文件、网络、注册表）
-/// - 不 panic（无 `unwrap()`、`expect(）`、越界索引)
-/// - 不调用任何非 `RtSafe` 标记的方法
+/// - 不触发 panic（无 `unwrap()`、`expect()`、越界索引）
+/// - 只调用同样满足本约束的方法
 ///
-/// `initialize` / `new` 等构造方法例外，它们在非实时路径中调用。
+/// `new` / `initialize` / `set_channel_indices` / `fixed_channel_indices` /
+/// `reset` 是控制路径方法，可分配临时缓冲与状态。EAPO 的 `FilterConfiguration::process`
+/// 与 `write` 只遍历 `loadConfig` 在加载线程预分配的对象；VxAPO 的 `Chain::process`
+/// 只遍历 `initialize` 预分配并初始化的过滤器。
 ///
 /// `Send + Sync` 上界：RT 类型要能在实时线程与构造线程之间传递/共享，
 /// 缺少这两个 auto trait 的标记没有意义。
-#[expect(dead_code, reason = "公开标记 trait，作为 RT 安全性契约保留")]
 pub unsafe trait RtSafe: Send + Sync {}
 
 /// 标记类型可以在实时路径中使用（值语义，无副作用）。
@@ -75,12 +80,12 @@ unsafe impl RtCopy for bool {}
 
 /// RT 编译期见证标记（零尺寸）。
 ///
-/// 无字段、无用户可达构造函数。RT harness（pipeline/process.rs 的 RT 内部函数）
-/// 在实时路径创建后按引用传递。其出现在调用栈中即为设计原则：
-/// **编译期能解决的问题，绝不拖到运行时**。
+/// 无字段、无用户可达构造函数。RT harness（`pipeline/process.rs::process_audio`）
+/// 在实时路径创建局部见证。它不承载运行时状态，只作为编译期见证的类型来源。
 ///
 /// `DspContext::rt_marker`（`PhantomData<RealtimeContext>`）将"此配置服务于 RT"的
-/// 语义落在编译期；`rt_assert_in_rt!` 的运行时断言由编译期见证承担。
+/// 语义落在编译期。`DspContext` 含 `Vec` / `String` / `HashMap`，只在非 RT 的
+/// 配置构建与初始化阶段构造；RT 路径只读取其标量字段，缓冲由 `initialize` 预分配。
 pub struct RealtimeContext {
     _private: (),
 }
@@ -288,6 +293,36 @@ mod tests {
 
     fn serial_lock() -> std::sync::MutexGuard<'static, ()> {
         TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    // ── RtSafe 编译期断言（实时可达类型） ──────────────────────────────────
+
+    #[test]
+    fn rt_safe_compile_time_witnesses() {
+        use crate::pipeline::chain::Chain;
+        use crate::pipeline::dsp::aural::AuralEnhancerFilter;
+        use crate::pipeline::dsp::biquad::BiquadFilter;
+        use crate::pipeline::dsp::compressor::CompressorFilter;
+        use crate::pipeline::dsp::filter::{ChannelScopedFilter, Filter, PassthroughFilter};
+        use crate::pipeline::dsp::gain::GainFilter;
+        use crate::pipeline::dsp::loudness::LoudnessFilter;
+        use crate::pipeline::dsp::peq_hybrid::HybridPeqFilter;
+        use crate::pipeline::dsp::reverb::ReverbFilter;
+        use crate::pipeline::dsp::wide::WideFilter;
+
+        fn assert_rt_safe<T: RtSafe + ?Sized>() {}
+        assert_rt_safe::<dyn Filter>();
+        assert_rt_safe::<Chain>();
+        assert_rt_safe::<PassthroughFilter>();
+        assert_rt_safe::<ChannelScopedFilter>();
+        assert_rt_safe::<AuralEnhancerFilter>();
+        assert_rt_safe::<BiquadFilter>();
+        assert_rt_safe::<CompressorFilter>();
+        assert_rt_safe::<GainFilter>();
+        assert_rt_safe::<LoudnessFilter>();
+        assert_rt_safe::<HybridPeqFilter>();
+        assert_rt_safe::<ReverbFilter>();
+        assert_rt_safe::<WideFilter>();
     }
 
     // ── RtGuard 基础 ────────────────────────────────────────────────────────

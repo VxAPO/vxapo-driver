@@ -3,12 +3,17 @@
 //! 工作在去交织空间。不拥有缓冲区，接受外部传入。
 
 use crate::pipeline::dsp::filter::Filter;
+use crate::pipeline::realtime::contract::RtSafe;
 
 /// Filter 链，按序执行 Filter。
 pub struct Chain {
     filters: Vec<Box<dyn Filter>>,
     total_latency: u32,
 }
+
+// SAFETY: Chain::process 只遍历 filters 并逐个调用 Filter::process（Filter 上界含 RtSafe）；
+// Vec 只在 add_filter/initialize 阶段改写，RT 路径不分配、不取锁、不做 I/O、不 panic。
+unsafe impl RtSafe for Chain {}
 
 impl Chain {
     /// 创建空链。
@@ -110,6 +115,7 @@ impl Default for Chain {
 mod tests {
     use super::*;
     use crate::pipeline::dsp::filter::PassthroughFilter;
+    use crate::pipeline::realtime::contract::RtSafe;
 
     #[derive(Debug)]
     struct GainFilter {
@@ -127,6 +133,9 @@ mod tests {
         channels: Vec<String>,
     }
 
+    // SAFETY: 测试假件 process 为空操作；initialize 重写 channels 属控制路径。
+    unsafe impl RtSafe for TestSelectFilter {}
+
     impl Filter for TestSelectFilter {
         fn process(&mut self, _samples: &mut [Vec<f32>], _frame_count: usize) {}
 
@@ -143,6 +152,9 @@ mod tests {
         }
     }
 
+    // SAFETY: 测试假件 process 只读取 initialized 标志并断言，不分配、不取锁、不做 I/O。
+    unsafe impl RtSafe for InitTrackingFilter {}
+
     impl Filter for InitTrackingFilter {
         fn process(&mut self, _samples: &mut [Vec<f32>], _frame_count: usize) {
             assert!(self.initialized, "filter process called before initialize");
@@ -156,6 +168,9 @@ mod tests {
             None
         }
     }
+
+    // SAFETY: 测试假件 process 只把 samples 切片逐样本乘以标量 gain，不分配、不取锁、不做 I/O。
+    unsafe impl RtSafe for GainFilter {}
 
     impl Filter for GainFilter {
         fn process(&mut self, samples: &mut [Vec<f32>], frame_count: usize) {

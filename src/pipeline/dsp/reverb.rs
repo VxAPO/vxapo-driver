@@ -35,6 +35,7 @@
 //! 省去逐采样冲刷；输出端 is_finite 兜底防止非有限值泄漏。
 
 use crate::pipeline::dsp::filter::Filter;
+use crate::pipeline::realtime::contract::RtSafe;
 
 /// 论文延迟表参考采样率（Table 1）。
 const DAT_REF_SR: f32 = 29761.0;
@@ -427,6 +428,10 @@ impl ReverbFilter {
         }
     }
 }
+
+// SAFETY: process 只读写 initialize 预分配的延迟线、抽头表与单极点状态，按槽位
+// 处理 samples；不分配、不取锁、不做 I/O、不 panic。
+unsafe impl RtSafe for ReverbFilter {}
 
 impl Filter for ReverbFilter {
     fn initialize(&mut self, sample_rate: u32, channel_names: &[String]) -> Option<Vec<String>> {
