@@ -18,7 +18,7 @@ use crate::pipeline::dsp::wide::WideParams;
 /// 单个参数的可调范围、步进、默认值与单位。
 ///
 /// 注意：本表给的是 driver 的**权威数值**，不做 UI 显示精度处理，长浮点
-/// （如 wide air=`0.354331`）在输入框里放不下，正常使用只需更少精度，
+/// （如 wide air=`0.2`）在输入框里放不下，正常使用只需更少精度，
 /// 显示层就近取整（如 `0.3543`）属 app 自身取舍，不是漂移。
 /// 同理，app 为「新增效果器」选定的 UI 起点若与 driver 默认值不同
 /// （如 wide `gain` 0.05 vs 0.0），那是产品取舍，应显式声明在 app 侧。
@@ -236,7 +236,7 @@ mod tests {
     }
 
     /// 默认值与各效果器实现的全精度默认值一致（防止表与实现漂移，含
-    /// wide air=0.354331、aural drive=1.76993、reverb damping=0.408290）。
+    /// wide air=0.2、aural drive=1.76993、reverb damping=0.408290）。
     #[test]
     fn defaults_track_filter_impls() {
         let find = |effect: &str, key: &str| -> f64 {

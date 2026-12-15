@@ -130,7 +130,7 @@ pub fn mix_plane_buffers(
 /// Idle → (nextConfig 到达) → Smoothing → (过渡完成) → Idle
 /// ```
 ///
-/// `pipeline.rs` 在每帧处理时调用 `advance` 获取当前混合因子。
+/// `object/apo/process.rs` 在每帧处理时调用 `advance` 获取当前混合因子。
 pub struct SmoothingProvider {
     /// 过渡总帧数。
     length: u32,
@@ -143,7 +143,7 @@ pub struct SmoothingProvider {
 impl SmoothingProvider {
     /// 创建新的过渡提供者。
     ///
-    /// - `length`：过渡帧数。常见值 = 采样率 / 10（100ms 过渡）。
+    /// - `length`：过渡帧数。常见值 = 采样率 / 100（10ms 过渡）。
     pub fn new(length: u32) -> Self {
         Self {
             length,
@@ -154,7 +154,7 @@ impl SmoothingProvider {
 
     /// 开始过渡。
     ///
-    /// 由 `pipeline.rs` 在检测到 `nextConfig` 可用时调用。
+    /// 由 `object/apo/process.rs` 在检测到新配置可用时调用。
     pub fn begin(&mut self) {
         self.counter = 0;
         self.active = true;
@@ -233,7 +233,7 @@ pub fn default_smoothing_length(sample_rate: u32) -> u32 {
 /// 根据采样率计算短过渡帧数（约 10ms）。
 #[cfg(test)]
 pub fn short_smoothing_length(sample_rate: u32) -> u32 {
-    sample_rate / 100 // 10ms
+    default_smoothing_length(sample_rate)
 }
 
 // ══════════════════════════════════════════════════════════════════════════════

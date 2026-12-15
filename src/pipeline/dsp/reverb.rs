@@ -13,10 +13,9 @@
 //! 拓扑正确性另与 ValleyRackFree `src/Plateau/Dattorro.cpp`（GPL-3.0-or-later）
 //! 及 johnhw/dattoro_reverb（MIT）交叉核对；本文件为 Rust 代码。
 //!
-//! config 语法（EAPO 风格，与 完全兼容）：
-//! `Reverb: RoomSize 1.0 Decay 0.566 Damping 0.408 Bandwidth 0.350
-//!  Density 1.0 Lat5 0.70 Lat6 0.50 PreDelay 0 ms MotionRate 0.11
-//!  MotionDepth 0.63 Wet 0.3 Dry 0.9`
+//! 配置模型（`[[effects]] type = "reverb"`）：`room_size` / `decay` / `damping` /
+//! `bandwidth` / `density` / `lat5` / `lat6` / `pre_delay_ms` / `motion_rate` /
+//! `motion_depth` / `wet` / `dry`。
 //!
 //! 参数语义：
 //! - RoomSize 0.5..1.5：槽内全部延迟时长缩放（1.0 = 论文原始尺寸）

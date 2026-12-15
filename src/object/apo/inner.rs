@@ -60,9 +60,9 @@ pub struct ApoObjectInner {
     pub frame_count_clamped: u32,
 }
 
-/// 启动静音保持时长（ms， 决策：直接静音 100ms，不做淡入）。
+/// 启动静音保持时长（ms）：Lock 后前 100ms 静音，之后直接恢复正常音量。
 pub(crate) const STARTUP_FADE_HOLD_MS: u32 = 100;
-/// 启动淡入时长（ms）：0 = 无淡入，静音结束后直接恢复正常音量。
+/// 启动淡入时长（ms）：0 = 无淡入。
 pub(crate) const STARTUP_FADE_RAMP_MS: u32 = 0;
 
 impl ApoObjectInner {
@@ -95,7 +95,7 @@ impl ApoObjectInner {
         }
     }
 
-    /// 对输出交织缓冲应用启动静音保持（默认 500ms，无淡入，RT 零分配）。
+    /// 对输出交织缓冲应用启动静音保持（`startup_fade_total` 为 0 时直通；RT 零分配）。
     pub(crate) fn apply_startup_fade(&mut self, out: &mut [f32], frames: usize, out_ch: usize) {
         let total = self.startup_fade_total;
         if total == 0 || out_ch == 0 {
