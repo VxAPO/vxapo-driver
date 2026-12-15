@@ -1,5 +1,9 @@
-use super::*;
+use std::sync::atomic::Ordering;
+
+use super::rt::record_rt_call;
+use crate::object::apo::ApoObject;
 use crate::object::vx_reg_props::CLSID_VXAPO_PRE_MIX;
+use crate::sys::com::apo_types::{APO_CONNECTION_PROPERTY, BUFFER_SILENT, BUFFER_VALID};
 
 /// 测试：`apo_process_panic_fallback` 在模拟 panic 后输出清零 + BUFFER_SILENT + error_count++。
 ///
