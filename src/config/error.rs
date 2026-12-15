@@ -2,29 +2,20 @@
 
 /// 配置解析错误类型。
 ///
-/// `ConditionFalse` 不作为错误返回，条件不满足时跳过行即可，不影响解析流程。
 /// 变体名与 Display 文案为对外错误信息契约，调整需同步 CLI/App 文案。
 #[derive(Debug, Clone, thiserror::Error)]
+// 变体名沿用 IoError/TomlError/ModelError，与既有错误文案与调用方匹配。
+#[allow(clippy::enum_variant_names)]
 pub enum ConfigError {
     /// 文件 I/O 错误。
     #[error("I/O error reading {path}: {message}")]
     IoError { path: String, message: String },
-    /// 命令语法错误（含文件名和行号）。
-    #[error("Syntax error in {file}:{line}: {message}")]
-    SyntaxError {
-        file: String,
-        line: usize,
-        message: String,
-    },
     /// TOML 反序列化失败。
     #[error("TOML error in {file}: {message}")]
     TomlError { file: String, message: String },
     /// FileModel → ChainModel 转换/校验失败。
     #[error("Config model error in {file}: {message}")]
     ModelError { file: String, message: String },
-    /// AbortFile 终止（Device: 命令设置）。
-    #[error("Parse aborted by Device: AbortFile")]
-    AbortFile,
 }
 
 impl From<ConfigError> for crate::utils::vx_error::VxApoError {
@@ -49,27 +40,23 @@ mod tests {
     }
 
     #[test]
-    fn display_syntax_error() {
-        let err = ConfigError::SyntaxError {
+    fn display_toml_error() {
+        let err = ConfigError::TomlError {
             file: "config.toml".into(),
-            line: 42,
-            message: "unknown command".into(),
+            message: "expected `=`".into(),
         };
         let msg = format!("{err}");
-        assert!(msg.contains("config.toml:42"));
-        assert!(msg.contains("unknown command"));
-    }
-
-    #[test]
-    fn display_abort_file() {
-        let msg = format!("{}", ConfigError::AbortFile);
-        assert!(msg.contains("AbortFile"));
+        assert!(msg.contains("config.toml"));
+        assert!(msg.contains("expected `=`"));
     }
 
     #[test]
     fn error_trait_impl() {
-        let err: Box<dyn std::error::Error> = Box::new(ConfigError::AbortFile);
-        assert!(err.to_string().contains("AbortFile"));
+        let err: Box<dyn std::error::Error> = Box::new(ConfigError::TomlError {
+            file: "config.toml".into(),
+            message: "bad".into(),
+        });
+        assert!(err.to_string().contains("TOML error"));
     }
 
     #[test]
