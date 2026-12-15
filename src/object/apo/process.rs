@@ -467,14 +467,13 @@ pub(crate) fn unlock_for_process(apo: &ApoObject_Impl) -> Result<()> {
     inner.startup_fade_total = 0;
     inner.startup_fade_remaining = 0;
     crate::object::apo::config::diag_append(&format!(
-        "UNLOCK clsid={:?} path={} ms={} rt_max_ms={} calls=[{}] hot=(out={:.4},in={:.4},secs={}) silent_dirty=(calls={},max_in={:.4}) clamped=(normal={},rt={})",
+        "UNLOCK clsid={:?} path={} ms={} calls=[{}] hot=(out={:.4},in={:.4},call={}) silent_dirty=(calls={},max_in={:.4}) clamped=(normal={},rt={})",
         apo.clsid,
         apo.config_path
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone(),
         unlock_start.elapsed().as_millis(),
-        inner.rt_max_call_ms,
         inner
             .last_calls
             .iter()
@@ -483,7 +482,7 @@ pub(crate) fn unlock_for_process(apo: &ApoObject_Impl) -> Result<()> {
             .join(" "),
         inner.hot_out_peak,
         inner.hot_in_peak,
-        inner.hot_secs,
+        inner.hot_call_seq,
         inner.silent_dirty_calls,
         inner.silent_dirty_max_in,
         apo.process_stats
@@ -495,11 +494,10 @@ pub(crate) fn unlock_for_process(apo: &ApoObject_Impl) -> Result<()> {
     inner.last_call_idx = 0;
     inner.hot_out_peak = 0.0;
     inner.hot_in_peak = 0.0;
-    inner.hot_secs = 0;
+    inner.hot_call_seq = 0;
     inner.silent_dirty_calls = 0;
     inner.silent_dirty_max_in = 0.0;
     inner.frame_count_clamped = 0;
-    inner.rt_max_call_ms = 0;
     // 临时 RT 转储：控制线程落盘（实时路径零文件 I/O）。
     let rt_dump = inner.rt_dump.take();
     drop(inner);
@@ -511,8 +509,11 @@ pub(crate) fn unlock_for_process(apo: &ApoObject_Impl) -> Result<()> {
 // RT 处理主体
 // ══════════════════════════════════════════════════════════════════════════════
 
-/// 记录一次 RT 调用的诊断快照：输入/输出峰值与缓冲标志写入环形数组，
-/// 同时维护锁定周期内的输出峰值高水位（Unlock 时随日志输出）。
+/// 记录一次 RT 调用的诊断快照：调用序号取 `last_call_idx + 1`（同一锁定周期内从 1
+/// 起逐次递增），与输入/输出峰值及缓冲标志写入环形数组，同时维护锁定周期内的
+/// 输出峰值高水位（Unlock 时随日志输出）。
+///
+/// 序号由 RT 侧自维护，不经系统时钟，记录路径只做内存读写。
 ///
 /// `clamped` 表示本帧在过渡/旁通路径发生了帧数截断，计数记入
 /// `inner.frame_count_clamped`；正常模式的截断由 `process_audio` 在截断处
@@ -520,7 +521,6 @@ pub(crate) fn unlock_for_process(apo: &ApoObject_Impl) -> Result<()> {
 #[allow(clippy::too_many_arguments)]
 fn record_rt_call(
     inner: &mut crate::object::apo::inner::ApoObjectInner,
-    secs: u64,
     frames: u32,
     clamped: bool,
     in_flags: u32,
@@ -528,8 +528,9 @@ fn record_rt_call(
     out_flags: u32,
     out_peak: f32,
 ) {
+    let seq = inner.last_call_idx + 1;
     let idx = (inner.last_call_idx % inner.last_calls.len() as u64) as usize;
-    inner.last_calls[idx] = (secs, frames, in_flags, in_peak, out_flags, out_peak);
+    inner.last_calls[idx] = (seq, frames, in_flags, in_peak, out_flags, out_peak);
     inner.last_call_idx += 1;
     if clamped {
         inner.frame_count_clamped = inner.frame_count_clamped.saturating_add(1);
@@ -537,7 +538,7 @@ fn record_rt_call(
     if out_peak > inner.hot_out_peak {
         inner.hot_out_peak = out_peak;
         inner.hot_in_peak = in_peak;
-        inner.hot_secs = secs;
+        inner.hot_call_seq = seq;
     }
     // dirty silent buffers(BUFFER_SILENT flag with non-zero content)
     // are the root cause of the self-feedback buzz; count them for verification.
@@ -549,21 +550,6 @@ fn record_rt_call(
 
 /// 脏静音缓冲判定阈值：输入峰值超过该值视为内容非零。
 const SILENT_DIRTY_THRESHOLD: f32 = 1.0e-3;
-
-// RT 诊断时间戳：debug 构建取 Unix 秒；release 固定 0，
-// 避免 RT 路径每帧 `SystemTime::now()` 系统调用（审查 #5 / 边界）。
-#[cfg(debug_assertions)]
-fn rt_diag_secs() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
-#[cfg(not(debug_assertions))]
-fn rt_diag_secs() -> u64 {
-    0
-}
 
 /// RT 路径统一交错切片构造。
 ///
@@ -705,10 +691,8 @@ impl ApoObject {
                 }
                 op.u32ValidFrameCount = frames as u32;
                 op.u32BufferFlags = BUFFER_SILENT;
-                let secs = rt_diag_secs();
                 record_rt_call(
                     inner_ref,
-                    secs,
                     frames as u32,
                     ip.u32ValidFrameCount as usize > max_frames,
                     BUFFER_SILENT.0 as u32,
@@ -759,12 +743,10 @@ impl ApoObject {
                 output_prop.u32BufferFlags = BUFFER_VALID;
                 // 诊断：过渡旁通帧也记录输入/输出峰值。
                 {
-                    let secs = rt_diag_secs();
                     let in_peak = src.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
                     let out_peak = dst.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
                     record_rt_call(
                         inner_ref,
-                        secs,
                         frames as u32,
                         input_prop.u32ValidFrameCount as usize > max_frames,
                         input_prop.u32BufferFlags.0 as u32,
@@ -885,11 +867,9 @@ impl ApoObject {
             output_prop.u32BufferFlags = BUFFER_VALID;
             // 诊断：过渡混合帧也记录输入/输出峰值。
             {
-                let secs = rt_diag_secs();
                 let out_peak = out_slice.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
                 record_rt_call(
                     inner_ref,
-                    secs,
                     frames as u32,
                     input_prop.u32ValidFrameCount as usize > max_frames,
                     input_prop.u32BufferFlags.0 as u32,
@@ -975,7 +955,6 @@ impl ApoObject {
         } else {
             0.0
         };
-        let call_start = std::time::Instant::now();
         process_audio(
             inputs,
             outputs,
@@ -984,9 +963,6 @@ impl ApoObject {
             &self.process_stats,
             tbufs.as_mut_slice(),
         );
-        // 诊断：RT 单次调用耗时（欠载排查）。
-        let call_ms = call_start.elapsed().as_millis() as u64;
-        inner_ref.rt_max_call_ms = inner_ref.rt_max_call_ms.max(call_ms);
         // 流启动淡入（静音保持 + 线性淡入，见 LockForProcess）。
         // 引擎在设备切换后可能边加载目标链边开播，首段断续慢速；
         // 淡入把听感变为“加载完再播”。仅 PreMix 实例启用（PostMix 直通）。
@@ -1006,11 +982,9 @@ impl ApoObject {
         }
         // 诊断：记录最近几次调用（Unlock 时输出），确认旧流停止前
         // 引擎是否送了最后一段真实音频（嗡声幅度随播放音量变化）。
-        let secs = rt_diag_secs();
         let out_peak = out_slice.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
         record_rt_call(
             inner_ref,
-            secs,
             frames as u32,
             // 正常模式的截断由 process_audio 计数，这里不重复计。
             false,
