@@ -170,6 +170,38 @@ fn rt_pending_reload_without_transition_signals_event() {
     let _ = &mut output_buf;
 }
 
+/// 过渡/旁通路径的帧截断计数：`record_rt_call` 在 `clamped=true` 时计 1，
+/// 正常帧不计；`Unlock` 日志读取并清零该计数。
+#[test]
+fn rt_record_rt_call_counts_clamped_frames() {
+    let apo = ApoObject::new(CLSID_VXAPO_PRE_MIX);
+    {
+        let mut inner = apo.mutex.lock().unwrap();
+        record_rt_call(
+            &mut inner,
+            0,
+            4,
+            true,
+            BUFFER_VALID.0 as u32,
+            0.0,
+            BUFFER_VALID.0 as u32,
+            0.0,
+        );
+        record_rt_call(
+            &mut inner,
+            0,
+            4,
+            false,
+            BUFFER_VALID.0 as u32,
+            0.0,
+            BUFFER_VALID.0 as u32,
+            0.0,
+        );
+        assert_eq!(inner.frame_count_clamped, 1);
+        inner.frame_count_clamped = 0;
+    }
+}
+
 /// 测试：CalcInputFrames / CalcOutputFrames panic 时返回保守值（不 panic、不越界）。
 ///
 /// `_Impl` 由 `#[implement]` 宏生成（无法直接构造），此处验证等价逻辑：

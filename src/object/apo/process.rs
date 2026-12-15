@@ -477,7 +477,7 @@ pub(crate) fn unlock_for_process(apo: &ApoObject_Impl) -> Result<()> {
     inner.startup_fade_total = 0;
     inner.startup_fade_remaining = 0;
     crate::object::apo::config::diag_append(&format!(
-        "UNLOCK clsid={:?} path={} ms={} rt_max_ms={} calls=[{}] hot=(out={:.4},in={:.4},secs={}) silent_dirty=(calls={},max_in={:.4})",
+        "UNLOCK clsid={:?} path={} ms={} rt_max_ms={} calls=[{}] hot=(out={:.4},in={:.4},secs={}) silent_dirty=(calls={},max_in={:.4}) clamped=(normal={},rt={})",
         apo.clsid,
         apo.config_path
             .lock()
@@ -496,6 +496,10 @@ pub(crate) fn unlock_for_process(apo: &ApoObject_Impl) -> Result<()> {
         inner.hot_secs,
         inner.silent_dirty_calls,
         inner.silent_dirty_max_in,
+        apo.process_stats
+            .frame_count_clamped
+            .swap(0, Ordering::Relaxed),
+        inner.frame_count_clamped,
     ));
     inner.last_calls = [(0, 0, 0, 0.0, 0, 0.0); 8];
     inner.last_call_idx = 0;
@@ -504,6 +508,7 @@ pub(crate) fn unlock_for_process(apo: &ApoObject_Impl) -> Result<()> {
     inner.hot_secs = 0;
     inner.silent_dirty_calls = 0;
     inner.silent_dirty_max_in = 0.0;
+    inner.frame_count_clamped = 0;
     inner.rt_max_call_ms = 0;
     // 临时 RT 转储：控制线程落盘（实时路径零文件 I/O）。
     let rt_dump = inner.rt_dump.take();
@@ -518,10 +523,16 @@ pub(crate) fn unlock_for_process(apo: &ApoObject_Impl) -> Result<()> {
 
 /// 记录一次 RT 调用的诊断快照：输入/输出峰值与缓冲标志写入环形数组，
 /// 同时维护锁定周期内的输出峰值高水位（Unlock 时随日志输出）。
+///
+/// `clamped` 表示本帧在过渡/旁通路径发生了帧数截断，计数记入
+/// `inner.frame_count_clamped`；正常模式的截断由 `process_audio` 在截断处
+/// 计 `ProcessStatistics::frame_count_clamped`，同一帧只计一次。
+#[allow(clippy::too_many_arguments)]
 fn record_rt_call(
     inner: &mut crate::object::apo::inner::ApoObjectInner,
     secs: u64,
     frames: u32,
+    clamped: bool,
     in_flags: u32,
     in_peak: f32,
     out_flags: u32,
@@ -530,6 +541,9 @@ fn record_rt_call(
     let idx = (inner.last_call_idx % inner.last_calls.len() as u64) as usize;
     inner.last_calls[idx] = (secs, frames, in_flags, in_peak, out_flags, out_peak);
     inner.last_call_idx += 1;
+    if clamped {
+        inner.frame_count_clamped = inner.frame_count_clamped.saturating_add(1);
+    }
     if out_peak > inner.hot_out_peak {
         inner.hot_out_peak = out_peak;
         inner.hot_in_peak = in_peak;
@@ -706,6 +720,7 @@ impl ApoObject {
                     inner_ref,
                     secs,
                     frames as u32,
+                    ip.u32ValidFrameCount as usize > max_frames,
                     BUFFER_SILENT.0 as u32,
                     in_peak,
                     BUFFER_SILENT.0 as u32,
@@ -761,6 +776,7 @@ impl ApoObject {
                         inner_ref,
                         secs,
                         frames as u32,
+                        input_prop.u32ValidFrameCount as usize > max_frames,
                         input_prop.u32BufferFlags.0 as u32,
                         in_peak,
                         BUFFER_VALID.0 as u32,
@@ -883,6 +899,7 @@ impl ApoObject {
                     inner_ref,
                     secs,
                     frames as u32,
+                    input_prop.u32ValidFrameCount as usize > max_frames,
                     input_prop.u32BufferFlags.0 as u32,
                     in_peak,
                     BUFFER_VALID.0 as u32,
@@ -927,15 +944,16 @@ impl ApoObject {
         // 正常模式：构造 ProcessParams 并调用 process_audio。
         let in_ch = inner.pipeline_context.input_channels;
         let out_ch = inner.pipeline_context.output_channels;
-        let frames =
-            // SAFETY: pp_inputs 为引擎传入的有效指针数组；只读取帧数，不涉及缓冲区。
-            (unsafe { (**pp_inputs).u32ValidFrameCount as usize }).min(max_frames);
+        // SAFETY: pp_inputs 为引擎传入的有效指针数组；只读取帧数，不涉及缓冲区。
+        let raw_frames = unsafe { (**pp_inputs).u32ValidFrameCount as usize };
+        let frames = raw_frames.min(max_frames);
         let params = ProcessParams {
             input_channels: in_ch,
             output_channels: out_ch,
             sample_rate: inner.pipeline_context.sample_rate,
             max_frame_count: max_frames,
-            valid_frame_count: frames,
+            // 传原始帧数，截断与计数都在 process_audio 的截断处完成（同一帧只计一次）。
+            valid_frame_count: raw_frames,
             error_policy: ErrorPolicy::Bypass,
             allow_silent_buffer: true,
         };
@@ -1003,6 +1021,8 @@ impl ApoObject {
             inner_ref,
             secs,
             frames as u32,
+            // 正常模式的截断由 process_audio 计数，这里不重复计。
+            false,
             input_one.u32BufferFlags.0 as u32,
             in_peak,
             output_one.u32BufferFlags.0 as u32,

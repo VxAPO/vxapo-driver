@@ -55,6 +55,9 @@ pub struct ApoObjectInner {
     pub silent_dirty_calls: u32,
     /// 脏静音缓冲中输入峰值的最大值。
     pub silent_dirty_max_in: f32,
+    /// RT 侧读到 `u32ValidFrameCount > max_frame_count` 的帧次数（过渡/旁通路径），
+    /// 与 `ProcessStatistics::frame_count_clamped` 合计即本次锁流的截断总数。
+    pub frame_count_clamped: u32,
 }
 
 /// 启动静音保持时长（ms， 决策：直接静音 100ms，不做淡入）。
@@ -88,6 +91,7 @@ impl ApoObjectInner {
             hot_secs: 0,
             silent_dirty_calls: 0,
             silent_dirty_max_in: 0.0,
+            frame_count_clamped: 0,
         }
     }
 

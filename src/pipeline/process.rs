@@ -33,12 +33,15 @@ pub struct ProcessParams {
 /// 处理统计（RT 安全原子计数）。
 pub struct ProcessStatistics {
     pub error_count: AtomicU32,
+    /// 引擎给出 `u32ValidFrameCount > max_frame_count` 的调用次数（截断发生处计数）。
+    pub frame_count_clamped: AtomicU32,
 }
 
 impl ProcessStatistics {
     pub fn new() -> Self {
         Self {
             error_count: AtomicU32::new(0),
+            frame_count_clamped: AtomicU32::new(0),
         }
     }
 }
@@ -182,6 +185,9 @@ pub fn process_audio(
     // 引擎违约给出超过 max_frame_count 的帧数时以截断代替越界：
     // frames 同时作为 BufferInfo 的帧数上限，切片与清零长度都按它截断。
     let frames = params.valid_frame_count.min(params.max_frame_count);
+    if params.valid_frame_count > params.max_frame_count {
+        stats.frame_count_clamped.fetch_add(1, Ordering::Relaxed);
+    }
 
     for (input_prop, output_prop) in input_props.iter().zip(output_props.iter_mut()) {
         let input_info = BufferInfo::from_prop(input_prop, in_ch, frames);
@@ -593,6 +599,70 @@ mod tests {
             "必须上报实际写入的 clamp 后帧数"
         );
         assert!(output_buf.iter().all(|&v| v == 0.0));
+    }
+
+    /// 帧截断计数：valid_frame_count > max_frame_count 时计 1，正常帧不计。
+    #[test]
+    fn frame_clamp_counter_increments_only_on_overflow() {
+        let stats = ProcessStatistics::new();
+        let mut chain = Chain::new();
+        let mut input_buf = vec![0.0f32; 8];
+        let mut output_buf = vec![0.0f32; 8];
+        let input_prop = APO_CONNECTION_PROPERTY {
+            pBuffer: input_buf.as_mut_ptr() as usize,
+            u32ValidFrameCount: 8,
+            u32BufferFlags: BUFFER_VALID,
+            u32Signature: 0,
+        };
+        let mut output_prop = APO_CONNECTION_PROPERTY {
+            pBuffer: output_buf.as_mut_ptr() as usize,
+            u32ValidFrameCount: 8,
+            u32BufferFlags: BUFFER_VALID,
+            u32Signature: 0,
+        };
+        let mut temp = vec![vec![0.0f32; 8]; 1];
+        // 正常帧：8 <= 8，不计数。
+        let params_ok = ProcessParams {
+            input_channels: 1,
+            output_channels: 1,
+            sample_rate: 48_000,
+            max_frame_count: 8,
+            valid_frame_count: 8,
+            error_policy: ErrorPolicy::Bypass,
+            allow_silent_buffer: true,
+        };
+        process_audio(
+            std::slice::from_ref(&input_prop),
+            std::slice::from_mut(&mut output_prop),
+            &params_ok,
+            &mut chain,
+            &stats,
+            &mut temp,
+        )
+        .unwrap();
+        assert_eq!(stats.frame_count_clamped.load(Ordering::Relaxed), 0);
+
+        // 违约帧：99 > 4，计 1 且输出帧数截断到 4。
+        let params_bad = ProcessParams {
+            input_channels: 1,
+            output_channels: 1,
+            sample_rate: 48_000,
+            max_frame_count: 4,
+            valid_frame_count: 99,
+            error_policy: ErrorPolicy::Bypass,
+            allow_silent_buffer: true,
+        };
+        process_audio(
+            std::slice::from_ref(&input_prop),
+            std::slice::from_mut(&mut output_prop),
+            &params_bad,
+            &mut chain,
+            &stats,
+            &mut temp,
+        )
+        .unwrap();
+        assert_eq!(stats.frame_count_clamped.load(Ordering::Relaxed), 1);
+        assert_eq!(output_prop.u32ValidFrameCount, 4);
     }
 
     /// 引擎违约帧数同时出现在 BUFFER_INVALID（Skip）与 BUFFER_SILENT（Silent）分支时，
