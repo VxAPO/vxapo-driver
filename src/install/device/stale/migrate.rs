@@ -116,21 +116,29 @@ pub fn migrate_install(
     let target_config = Path::new(CONFIG_ROOT).join(new_guid).join("config.toml");
     let target_snapshot = Path::new(SNAPSHOT_DIR).join(format!("{new_guid}.json"));
 
-    if let Some(source) = &config_source
-        && !source.guid.eq_ignore_ascii_case(new_guid)
-    {
-        archive_target_file(new_guid, "config.toml")?;
-        copy_file(&source.path, &target_config)?;
-        copied_files.push(target_config.clone());
-        config_migrated = true;
-    }
-    if let Some(source) = &snapshot_source
-        && !source.guid.eq_ignore_ascii_case(new_guid)
-    {
-        archive_target_file(new_guid, "snapshot.json")?;
-        copy_file(&source.path, &target_snapshot)?;
-        copied_files.push(target_snapshot.clone());
-        snapshot_migrated = true;
+    // 复制阶段任一步失败都删除已复制的目标文件，避免目标只迁移了一半。
+    let copy_result: Result<()> = (|| {
+        if let Some(source) = &config_source
+            && !source.guid.eq_ignore_ascii_case(new_guid)
+        {
+            archive_target_file(new_guid, "config.toml")?;
+            copy_file(&source.path, &target_config)?;
+            copied_files.push(target_config.clone());
+            config_migrated = true;
+        }
+        if let Some(source) = &snapshot_source
+            && !source.guid.eq_ignore_ascii_case(new_guid)
+        {
+            archive_target_file(new_guid, "snapshot.json")?;
+            copy_file(&source.path, &target_snapshot)?;
+            copied_files.push(target_snapshot.clone());
+            snapshot_migrated = true;
+        }
+        Ok(())
+    })();
+    if let Err(e) = copy_result {
+        rollback_copied_files(&copied_files);
+        return Err(e);
     }
 
     // 迁移由提权 CLI 执行，复制出来的 config.toml 会继承「管理员可写、交互用户只读」
@@ -161,11 +169,7 @@ pub fn migrate_install(
         // 修复失败时删除已复制的目标文件：目标端点未完成修复，留着迁移来的
         // 配置/快照会让下次重试看到「目标已有配置」而选错来源。
         if let Err(e) = repair_install(new_guid, &target.name, mode) {
-            for file in &copied_files {
-                if let Err(ce) = fs::remove_file(file) {
-                    log::warn!("stale migrate: 回滚删除 {} 失败：{ce}", file.display());
-                }
-            }
+            rollback_copied_files(&copied_files);
             return Err(e);
         }
         // 槽位改写要**重启端点**才生效：引擎缓存端点 APO 链，只改注册表不会
@@ -238,11 +242,7 @@ pub fn migrate_install(
     }
 
     if !target_health(new_guid).unwrap_or(false) {
-        for file in &copied_files {
-            if let Err(ce) = fs::remove_file(file) {
-                log::warn!("stale migrate: 回滚删除 {} 失败：{ce}", file.display());
-            }
-        }
+        rollback_copied_files(&copied_files);
         return Err(VxApoError::internal(
             "迁移后目标端点的 VxAPO 安装状态仍不完整（version / Child APOs 缺失）",
         ));
@@ -386,6 +386,17 @@ pub(super) fn copy_file(src: &Path, dst: &Path) -> Result<()> {
     let tmp = dst.with_extension("migration.tmp");
     fs::copy(src, &tmp).map_err(|e| VxApoError::internal(format!("复制文件失败：{e}")))?;
     rename_with_retry(&tmp, dst).map_err(|e| VxApoError::internal(format!("替换文件失败：{e}")))
+}
+
+/// 删除本次迁移已复制到目标的文件（失败时回滚）。
+///
+/// 单文件删除失败只记日志，继续删其余文件。
+pub(super) fn rollback_copied_files(files: &[PathBuf]) {
+    for file in files {
+        if let Err(e) = fs::remove_file(file) {
+            log::warn!("stale migrate: 回滚删除 {} 失败：{e}", file.display());
+        }
+    }
 }
 
 /// `tmp → 目标` 原子替换，带退避重试。

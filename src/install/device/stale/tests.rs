@@ -186,3 +186,19 @@ fn mode_from_slots_roundtrip_covers_install_modes() {
         assert_eq!(mode_from_slots(&pre, &post), Some(mode), "{mode:?}");
     }
 }
+
+#[test]
+fn rollback_copied_files_removes_only_created_files() {
+    let base = temp_base("vxapo_stale_rollback_test");
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+    let created = base.join("config.toml");
+    let missing = base.join("snapshot.json");
+    fs::write(&created, b"data").unwrap();
+
+    // 已复制文件被删除；不存在的文件不报错。
+    rollback_copied_files(&[created.clone(), missing.clone()]);
+    assert!(!created.exists(), "已复制文件应被删除");
+    assert!(!missing.exists());
+    let _ = fs::remove_dir_all(&base);
+}
