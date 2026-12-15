@@ -28,7 +28,7 @@ COM/APO 约定而不绕开它们。** 本节只列做法与可核验位置。
 | 用 windows-rs 类型化绑定代替手写 COM 样板 | APO 接口取自 windows-rs 0.62 `Win32::Media::Audio::Apo`（含 `*_Impl` traits）；`ClassFactory` 由 `#[implement]` 生成 vtable 与引用计数 | `object/factory.rs` |
 | `unsafe` 收敛在 FFI 边界并逐处注明 | 515 处 / 43 个文件（大头在 `aggregate/vtable.rs`、`audiodg/service.rs`、`dll_exports.rs`、`factory.rs`、`process/rt_process.rs`），配 412 处 `// SAFETY:` 说明；唯一手写 vtable 偏移在 COM 聚合外壳（引擎要求多接口固定 offset 布局），该处注明布局依据 | `src/`（搜索 `unsafe`）、`object/apo/aggregate.rs` |
 | 实时约束写进类型系统 | `unsafe trait RtSafe` 约束实时可达方法（经 `Filter::process` 与 `Chain::process` 到达）无分配、无锁、无 I/O、无 panic，`Filter` trait 以它为界，`Chain` 与内置滤波器均实现；`RtCopy` 约束值语义类型；`RealtimeContext` 为零尺寸编译期见证，RT 入口创建 `RtGuard` 建立 RT 上下文；发布构建 `panic = "abort"`；链上零分配 | `pipeline/realtime/`、`pipeline/chain.rs` |
-| 以测试与告警作为回归基线 | **567** 个测试通过（1 ignored 为真机用例）；release 下 557 passed / 1 ignored；`cargo build` 与 `cargo build --tests` 均 0 告警；`cargo clippy --all-targets -- -D warnings` 退出码 0 | `cargo test`、`cargo test --release`、`cargo build --tests`、`cargo clippy` |
+| 以测试与告警作为回归基线 | **580** 个测试通过（1 ignored 为真机用例）；release 下 570 passed / 1 ignored；`cargo build` 与 `cargo build --tests` 均 0 告警；`cargo clippy --all-targets -- -D warnings` 退出码 0 | `cargo test`、`cargo test --release`、`cargo build --tests`、`cargo clippy` |
 
 ## 2 · 与 Equalizer APO 的差异
 
