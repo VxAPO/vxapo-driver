@@ -77,15 +77,11 @@ impl Chain {
     /// 在去交织空间执行 Filter 链。
     ///
     /// `samples[channel][frame]`，纯计算操作：无锁、无分配、无 I/O。
-    pub fn process(
-        &mut self,
-        samples: &mut [Vec<f32>],
-        frame_count: usize,
-    ) -> crate::utils::vx_error::Result<()> {
+    /// 滤波器 `process` 无错误通道，失败兜底只有 RT 入口的 panic 捕获。
+    pub fn process(&mut self, samples: &mut [Vec<f32>], frame_count: usize) {
         for filter in self.filters.iter_mut() {
             filter.process(samples, frame_count);
         }
-        Ok(())
     }
 
     /// 重置所有 Filter 状态。
@@ -200,7 +196,7 @@ mod tests {
         c2.initialize(48000, &["L".into(), "R".into()]);
         assert_eq!(c2.filter_count(), 1);
         let mut samples = vec![vec![0.0f32; 4]; 2];
-        c2.process(&mut samples, 4).unwrap();
+        c2.process(&mut samples, 4);
     }
 
     #[test]
@@ -209,7 +205,7 @@ mod tests {
         c.add_filter(Box::new(GainFilter { gain: 2.0 })).unwrap();
         c.add_filter(Box::new(GainFilter { gain: 0.5 })).unwrap();
         let mut samples = vec![vec![1.0, 2.0, 3.0]];
-        c.process(&mut samples, 3).unwrap();
+        c.process(&mut samples, 3);
         // 2.0 × 0.5 = 1.0
         assert_eq!(samples[0], vec![1.0, 2.0, 3.0]);
     }
@@ -231,7 +227,7 @@ mod tests {
         chain.initialize(48000, &["L".into(), "R".into()]);
 
         let mut samples = vec![vec![1.0f32; 200], vec![1.0f32; 200]];
-        chain.process(&mut samples, 200).unwrap();
+        chain.process(&mut samples, 200);
 
         // 平滑 128 步后到达 +6 dB；L（槽位 0）必须保持原样。
         assert!(

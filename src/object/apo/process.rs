@@ -19,9 +19,7 @@ use crate::pipeline::context::PipelineContext;
 use crate::pipeline::dsp::filter::{DeviceType, DspContext, ProcessingStage};
 use crate::pipeline::dsp::math::init_audio_thread;
 use crate::pipeline::format::{AudioFormat, extract_format};
-use crate::pipeline::process::{
-    ErrorPolicy, ProcessParams, process_audio, process_chain_interleaved,
-};
+use crate::pipeline::process::{ProcessParams, process_audio, process_chain_interleaved};
 use crate::pipeline::realtime::contract::RtGuard;
 use crate::rt_assert_in_rt;
 use crate::sys::audio_defs::get_channel_names;
@@ -827,7 +825,7 @@ impl ApoObject {
                     tbuf_old.len()
                 );
                 tbuf_old[..n].fill(0.0);
-                let _ = process_chain_interleaved(
+                process_chain_interleaved(
                     old_chain,
                     input_slice,
                     tbuf_old.as_mut_slice(),
@@ -848,7 +846,7 @@ impl ApoObject {
                 tbuf_new.len()
             );
             tbuf_new[..n].fill(0.0);
-            let _ = process_chain_interleaved(
+            process_chain_interleaved(
                 current_chain.as_mut(),
                 input_slice,
                 tbuf_new.as_mut_slice(),
@@ -949,7 +947,6 @@ impl ApoObject {
             max_frame_count: max_frames,
             // 传原始帧数，截断与计数都在 process_audio 的截断处完成（同一帧只计一次）。
             valid_frame_count: raw_frames,
-            error_policy: ErrorPolicy::Bypass,
             allow_silent_buffer: true,
         };
         // pp_inputs / pp_outputs 是 APO_CONNECTION_PROPERTY**（指针数组）。
@@ -980,7 +977,7 @@ impl ApoObject {
             0.0
         };
         let call_start = std::time::Instant::now();
-        let _ = process_audio(
+        process_audio(
             inputs,
             outputs,
             &params,

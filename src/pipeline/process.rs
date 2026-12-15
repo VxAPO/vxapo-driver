@@ -6,17 +6,6 @@ use crate::pipeline::buffer::{BufferAction, BufferInfo, evaluate_buffer};
 use crate::pipeline::chain::Chain;
 use crate::pipeline::interleave::{deinterleave_into, interleave_from_guarded};
 use crate::sys::com::apo_types::{APO_CONNECTION_PROPERTY, BUFFER_SILENT, BUFFER_VALID};
-use crate::utils::vx_error::Result;
-
-/// 错误恢复策略。
-#[derive(Copy, Clone)]
-pub enum ErrorPolicy {
-    /// 链处理失败时直通（仅当输入有效时安全）。
-    Bypass,
-    /// 链处理失败时静音。生产默认 Bypass，测试覆盖静音分支。
-    #[cfg_attr(not(test), allow(dead_code))]
-    Silence,
-}
 
 /// 处理参数。
 pub struct ProcessParams {
@@ -26,7 +15,6 @@ pub struct ProcessParams {
     pub sample_rate: u32,
     pub max_frame_count: usize,
     pub valid_frame_count: usize,
-    pub error_policy: ErrorPolicy,
     pub allow_silent_buffer: bool,
 }
 
@@ -87,40 +75,25 @@ pub(crate) unsafe fn bypass_copy_raw(
     }
 }
 
-/// 统一错误恢复：链处理失败时按策略恢复输出。
+/// 缓冲不就绪时的直通兜底：把输入按 memmove 语义复制到输出，并累计错误计数。
 ///
 /// 裸指针接口供 in-place 场景使用，输入与输出可重叠。
 ///
 /// # Safety
 /// `input` 可读至少 `input_len` 个 f32，`output` 可写至少 `output_len` 个 f32；
-/// 两者重叠时 Bypass 分支由 `bypass_copy_raw` 按 memmove 语义处理。
-pub unsafe fn apply_error_policy_raw(
-    result: Result<()>,
+/// 两者重叠时由 `bypass_copy_raw` 按 memmove 语义处理。
+pub unsafe fn bypass_fallback_raw(
     input: *const f32,
     input_len: usize,
     output: *mut f32,
     output_len: usize,
-    policy: ErrorPolicy,
     stats: &ProcessStatistics,
 ) {
-    match result {
-        Ok(()) => {}
-        Err(_) => {
-            stats.error_count.fetch_add(1, Ordering::Relaxed);
-            match policy {
-                // SAFETY: 调用方契约保证 input/output 容量覆盖各自长度，
-                // bypass_copy_raw 按 memmove 语义处理重叠区间。
-                ErrorPolicy::Bypass => unsafe {
-                    bypass_copy_raw(input, output, input_len, output_len);
-                },
-                ErrorPolicy::Silence => {
-                    // SAFETY: 调用方契约保证 output 可写至少 output_len 个 f32。
-                    unsafe {
-                        std::ptr::write_bytes(output, 0, output_len);
-                    }
-                }
-            }
-        }
+    stats.error_count.fetch_add(1, Ordering::Relaxed);
+    // SAFETY: 调用方契约保证 input/output 容量覆盖各自长度，
+    // bypass_copy_raw 按 memmove 语义处理重叠区间。
+    unsafe {
+        bypass_copy_raw(input, output, input_len, output_len);
     }
 }
 
@@ -137,7 +110,7 @@ pub fn process_chain_interleaved(
     out_channels: usize,
     frame_count: usize,
     temp: &mut [Vec<f32>],
-) -> Result<()> {
+) {
     // 防御：过渡路径可能收到超过平面缓冲容量的帧数，
     // 直接旁通而不是 panic，避免 audiodg 崩溃/连锁静音。
     let io_ok = frame_count
@@ -152,7 +125,7 @@ pub fn process_chain_interleaved(
         && temp[..out_channels].iter().all(|b| b.len() >= frame_count);
     if !(io_ok && temp_ok) {
         bypass_copy(input, output);
-        return Ok(());
+        return;
     }
     deinterleave_into(input, temp, in_channels, frame_count);
     // 输出通道扩展：后通道清零 + mono 上混（与 process_audio 的 Step 3 一致）。
@@ -163,9 +136,8 @@ pub fn process_chain_interleaved(
         let (first, rest) = temp.split_at_mut(1);
         rest[0][..frame_count].copy_from_slice(&first[0][..frame_count]);
     }
-    chain.process(&mut temp[..out_channels], frame_count)?;
+    chain.process(&mut temp[..out_channels], frame_count);
     interleave_from_guarded(&temp[..out_channels], output, out_channels, frame_count);
-    Ok(())
 }
 
 /// 正常模式的完整处理流程。
@@ -179,7 +151,7 @@ pub fn process_audio(
     chain: &mut Chain,
     stats: &ProcessStatistics,
     temp_buffers: &mut [Vec<f32>],
-) -> Result<()> {
+) {
     let in_ch = params.input_channels as usize;
     let out_ch = params.output_channels as usize;
     // 引擎违约给出超过 max_frame_count 的帧数时以截断代替越界：
@@ -232,17 +204,7 @@ pub fn process_audio(
             // SAFETY: input_info / output_info 的 total_samples() 不超过各自引擎缓冲容量，
             // 两者可重叠，bypass_copy_raw 按 memmove 语义处理。
             unsafe {
-                apply_error_policy_raw(
-                    Err(crate::utils::vx_error::VxApoError::internal(
-                        "temp buffer smaller than valid frame count",
-                    )),
-                    input_ptr,
-                    input_len,
-                    output_ptr,
-                    output_len,
-                    ErrorPolicy::Bypass,
-                    stats,
-                );
+                bypass_fallback_raw(input_ptr, input_len, output_ptr, output_len, stats);
             }
             output_prop.u32BufferFlags = BUFFER_VALID;
             // 帧数须如实上报：输出缓冲装不下 frames 时，只报实际写入的帧数。
@@ -279,43 +241,17 @@ pub fn process_audio(
         let active_ch = out_ch.min(temp_buffers.len());
 
         // 空链快路径：去交织缓冲原样即输出，跳过链遍历。
-        let result = if chain.is_empty() {
-            // 空链：temp_buffers 已是输入（deinterleave 写入），无操作即通过。
-            Ok(())
-        } else {
+        if !chain.is_empty() {
             // 用 RT 编译期见证标记此路径为实时处理。
             let _rt = crate::pipeline::realtime::contract::RealtimeContext::new();
-            chain.process(&mut temp_buffers[..active_ch], frames)
-        };
+            chain.process(&mut temp_buffers[..active_ch], frames);
+        }
 
         // SAFETY: output_info 的 total_samples() 不超过输出缓冲容量，
         // &mut output_info 保证独占访问；输入借用在上方使用完毕后已释放。
         let output_slice = unsafe { output_info.as_slice_mut() };
 
-        // Step 5: 错误恢复
-        if result.is_err() {
-            // SAFETY: 输入与输出的 total_samples() 不超过各自引擎缓冲容量，
-            // 两者可重叠，bypass_copy_raw 按 memmove 语义处理。
-            unsafe {
-                apply_error_policy_raw(
-                    result,
-                    input_ptr,
-                    input_len,
-                    output_ptr,
-                    output_len,
-                    params.error_policy,
-                    stats,
-                );
-            }
-            output_prop.u32BufferFlags = match params.error_policy {
-                ErrorPolicy::Bypass => BUFFER_VALID,
-                ErrorPolicy::Silence => BUFFER_SILENT,
-            };
-            output_prop.u32ValidFrameCount = frames as u32;
-            continue;
-        }
-
-        // Step 6: 去交织 → 交织
+        // Step 5: 去交织 → 交织
         interleave_from_guarded(
             &temp_buffers[..out_ch.min(temp_buffers.len())],
             output_slice,
@@ -333,7 +269,6 @@ pub fn process_audio(
         // 缺失 → 引擎判输出无效 → 完全无声（实测 audiodg 加载但无声根因）。
         output_prop.u32ValidFrameCount = frames as u32;
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -342,20 +277,17 @@ mod tests {
     use crate::sys::com::apo_types::BUFFER_INVALID;
 
     #[test]
-    fn error_policy_bypass_copies_input() {
+    fn bypass_fallback_copies_input_and_counts_error() {
         let stats = ProcessStatistics::new();
         let input = [1.0f32, 2.0, 3.0, 4.0];
         let mut out = [0.0f32; 4];
-        let result: Result<()> = Err(crate::utils::vx_error::VxApoError::internal("test"));
         // SAFETY: input 与 out 为不同分配、长度均为 4，裸指针接口只读写 4 个元素。
         unsafe {
-            apply_error_policy_raw(
-                result,
+            bypass_fallback_raw(
                 input.as_ptr(),
                 input.len(),
                 out.as_mut_ptr(),
                 out.len(),
-                ErrorPolicy::Bypass,
                 &stats,
             );
         }
@@ -363,25 +295,14 @@ mod tests {
         assert_eq!(stats.error_count.load(Ordering::Relaxed), 1);
     }
 
+    /// `Chain::process` 无错误通道，链处理失败兜底只有缓冲不就绪的直通复制
+    /// 与 RT 入口的 panic 捕获。
     #[test]
-    fn error_policy_silence_zeroes() {
-        let stats = ProcessStatistics::new();
-        let input = [9.0f32; 4];
-        let mut out = [1.0f32; 4];
-        let result: Result<()> = Err(crate::utils::vx_error::VxApoError::internal("test"));
-        // SAFETY: input 与 out 为不同分配、长度均为 4，Silence 分支只清零 out。
-        unsafe {
-            apply_error_policy_raw(
-                result,
-                input.as_ptr(),
-                input.len(),
-                out.as_mut_ptr(),
-                out.len(),
-                ErrorPolicy::Silence,
-                &stats,
-            );
-        }
-        assert_eq!(out, [0.0; 4]);
+    fn chain_process_has_no_error_channel() {
+        let mut chain = Chain::new();
+        let mut samples = vec![vec![1.0f32; 4]];
+        chain.process(&mut samples, 4);
+        assert_eq!(samples[0], vec![1.0; 4]);
     }
 
     #[test]
@@ -390,7 +311,7 @@ mod tests {
         let input = vec![1.0, 2.0, 3.0, 4.0];
         let mut output = vec![0.0; 4];
         let mut temp = vec![vec![0.0; 4]; 2];
-        process_chain_interleaved(&mut chain, &input, &mut output, 2, 2, 2, &mut temp).unwrap();
+        process_chain_interleaved(&mut chain, &input, &mut output, 2, 2, 2, &mut temp);
         assert_eq!(input, output);
     }
 
@@ -403,7 +324,7 @@ mod tests {
         let input = vec![1.0, 2.0, 3.0, 4.0];
         let mut output = vec![9.0; 12];
         let mut temp = vec![vec![0.0; 2]; 6];
-        process_chain_interleaved(&mut chain, &input, &mut output, 2, 6, 2, &mut temp).unwrap();
+        process_chain_interleaved(&mut chain, &input, &mut output, 2, 6, 2, &mut temp);
         assert_eq!(
             output,
             vec![1.0, 2.0, 0.0, 0.0, 0.0, 0.0, 3.0, 4.0, 0.0, 0.0, 0.0, 0.0]
@@ -413,7 +334,7 @@ mod tests {
         let input = vec![1.0, 2.0];
         let mut output = vec![9.0; 12];
         let mut temp = vec![vec![0.0; 2]; 6];
-        process_chain_interleaved(&mut chain, &input, &mut output, 1, 6, 2, &mut temp).unwrap();
+        process_chain_interleaved(&mut chain, &input, &mut output, 1, 6, 2, &mut temp);
         assert_eq!(
             output,
             vec![1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 2.0, 2.0, 0.0, 0.0, 0.0, 0.0]
@@ -467,7 +388,6 @@ mod tests {
             sample_rate: 48_000,
             max_frame_count: 2,
             valid_frame_count: 2,
-            error_policy: ErrorPolicy::Bypass,
             allow_silent_buffer: true,
         };
         let mut temp = vec![vec![0.0f32; 2]; 2];
@@ -478,8 +398,7 @@ mod tests {
             &mut chain,
             &stats,
             &mut temp,
-        )
-        .unwrap();
+        );
         assert_eq!(buf, vec![2.0, 4.0, 6.0, 8.0]);
         assert_eq!(output_prop.u32BufferFlags, BUFFER_VALID);
         assert_eq!(output_prop.u32ValidFrameCount, 2);
@@ -533,7 +452,6 @@ mod tests {
             sample_rate: 48_000,
             max_frame_count: 4,
             valid_frame_count: 4,
-            error_policy: ErrorPolicy::Bypass,
             allow_silent_buffer: true,
         };
         let mut temp = vec![vec![0.0f32; 4]; 1];
@@ -544,8 +462,7 @@ mod tests {
             &mut chain,
             &stats,
             &mut temp,
-        )
-        .unwrap();
+        );
         assert!(
             output_buf.iter().all(|&v| v == 0.0),
             "silent input must zero output"
@@ -581,7 +498,6 @@ mod tests {
             sample_rate: 48_000,
             max_frame_count: 4,
             valid_frame_count: 99,
-            error_policy: ErrorPolicy::Bypass,
             allow_silent_buffer: true,
         };
         let mut temp = vec![vec![0.0f32; 4]; 1];
@@ -592,8 +508,7 @@ mod tests {
             &mut chain,
             &stats,
             &mut temp,
-        )
-        .unwrap();
+        );
         assert_eq!(
             output_prop.u32ValidFrameCount, 4,
             "必须上报实际写入的 clamp 后帧数"
@@ -628,7 +543,6 @@ mod tests {
             sample_rate: 48_000,
             max_frame_count: 8,
             valid_frame_count: 8,
-            error_policy: ErrorPolicy::Bypass,
             allow_silent_buffer: true,
         };
         process_audio(
@@ -638,8 +552,7 @@ mod tests {
             &mut chain,
             &stats,
             &mut temp,
-        )
-        .unwrap();
+        );
         assert_eq!(stats.frame_count_clamped.load(Ordering::Relaxed), 0);
 
         // 违约帧：99 > 4，计 1 且输出帧数截断到 4。
@@ -649,7 +562,6 @@ mod tests {
             sample_rate: 48_000,
             max_frame_count: 4,
             valid_frame_count: 99,
-            error_policy: ErrorPolicy::Bypass,
             allow_silent_buffer: true,
         };
         process_audio(
@@ -659,8 +571,7 @@ mod tests {
             &mut chain,
             &stats,
             &mut temp,
-        )
-        .unwrap();
+        );
         assert_eq!(stats.frame_count_clamped.load(Ordering::Relaxed), 1);
         assert_eq!(output_prop.u32ValidFrameCount, 4);
     }
@@ -692,7 +603,6 @@ mod tests {
                 sample_rate: 48_000,
                 max_frame_count: 4,
                 valid_frame_count: 99,
-                error_policy: ErrorPolicy::Bypass,
                 allow_silent_buffer: allow_silent,
             };
             let mut temp = vec![vec![0.0f32; 4]; 1];
@@ -703,8 +613,7 @@ mod tests {
                 &mut chain,
                 &stats,
                 &mut temp,
-            )
-            .unwrap();
+            );
             assert_eq!(output_prop.u32BufferFlags, BUFFER_SILENT);
             assert_eq!(output_prop.u32ValidFrameCount, 4);
             assert!(output_backing[..4].iter().all(|&v| v == 0.0));
@@ -741,7 +650,6 @@ mod tests {
             sample_rate: 48_000,
             max_frame_count: 4,
             valid_frame_count: 99,
-            error_policy: ErrorPolicy::Bypass,
             allow_silent_buffer: true,
         };
         let mut temp = vec![vec![0.0f32; 4]; 1];
@@ -752,8 +660,7 @@ mod tests {
             &mut chain,
             &stats,
             &mut temp,
-        )
-        .unwrap();
+        );
         assert_eq!(output_prop.u32BufferFlags, BUFFER_SILENT);
         assert_eq!(output_prop.u32ValidFrameCount, 4);
         assert!(output_backing[..4].iter().all(|&v| v == 0.0));
@@ -794,7 +701,6 @@ mod tests {
             sample_rate: 48_000,
             max_frame_count: 4,
             valid_frame_count: 99,
-            error_policy: ErrorPolicy::Bypass,
             allow_silent_buffer: true,
         };
         let mut temp = vec![vec![0.0f32; 4]; 1];
@@ -805,8 +711,7 @@ mod tests {
             &mut chain,
             &stats,
             &mut temp,
-        )
-        .unwrap();
+        );
         assert_eq!(output_prop.u32BufferFlags, BUFFER_VALID);
         assert_eq!(output_prop.u32ValidFrameCount, 4);
         assert!(output_backing[..4].iter().all(|&v| v == 1.0));

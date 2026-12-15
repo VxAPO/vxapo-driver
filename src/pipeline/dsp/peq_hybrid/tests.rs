@@ -825,7 +825,7 @@ fn sine_waveform_preserved_per_band_blocks_cascaded() {
             block[0][i] = v;
             block[1][i] = v * 0.5;
         }
-        chain.process(&mut block, n).unwrap();
+        chain.process(&mut block, n);
         out[0][start..start + n].copy_from_slice(&block[0]);
         out[1][start..start + n].copy_from_slice(&block[1]);
     }
