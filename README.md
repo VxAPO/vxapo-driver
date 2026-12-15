@@ -206,7 +206,7 @@ RT 契约与诊断口径（`pipeline/realtime/contract.rs`、`object/apo/process
   `silent_dirty=(calls,max_in)` 统计标为静音但内容非零的输入；
   `clamped=(normal,rt)` 统计帧数截断。`calls` 首列是同一锁定周期内从 1 起逐次递增的
   调用序号，由 RT 侧自维护，不读系统时钟；`hot` 第三项是同一序号。
-  日志不输出 `rt_max_ms`、`hot_secs` 或 `rt_diag_secs` 字段。
+  日志只含调用序号、峰值、脏静音计数与帧数截断计数，不含时钟耗时或秒级时间戳字段。
 
 | 现象 | 排查方式 |
 |---|---|
@@ -486,8 +486,9 @@ RT contract and diagnostics (`pipeline/realtime/contract.rs`, `object/apo/proces
   silent with non-zero content; `clamped=(normal,rt)` counts frame truncation. The first
   column of `calls` is a call sequence number starting at 1 and incrementing per call within
   one lock cycle, maintained on the RT side without reading the system clock; the third item
-  of `hot` uses the same sequence number. The log emits no `rt_max_ms`, `hot_secs` or
-  `rt_diag_secs` fields.
+  of `hot` uses the same sequence number. The log carries only call sequence numbers,
+  peaks, dirty-silent counters and frame-truncation counters; it has no clock-duration or
+  wall-clock second fields.
 
 | Symptom | What to check |
 |---|---|

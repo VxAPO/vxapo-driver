@@ -219,7 +219,7 @@ facade 导出清单（按 `pub use` 分组）：
 - `silent_dirty=(calls,max_in)`：输入标为 `BUFFER_SILENT` 但峰值超过 `1e-3` 的调用次数与
   最大输入峰值。
 - `clamped=(normal,rt)`：帧数截断计数。
-- 日志不含 `rt_max_ms` / `rt_max_call_ms` / `hot_secs` / `rt_diag_secs` 字段。
+- 日志只含调用序号、峰值、脏静音计数与帧数截断计数，不含时钟耗时或秒级时间戳字段。
 
 `reload_event` 是 `ApoObject` 的字段（`AtomicUsize` 原子镜像），`ApoObject::new` 创建，
 随对象存续；RT 侧 `signal_reload` 只做原子读与 `SetEvent`，watcher 周期借用同一句柄；
