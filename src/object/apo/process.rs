@@ -32,13 +32,6 @@ use crate::sys::com::apo_types::{
 };
 use crate::sys::com::prelude::{E_FAIL, HRESULT};
 
-/// 卷积型 GraphicEQ 的内部隐藏延迟相关预留（分块 FFT 块大小 128）；
-/// 临时缓冲按此预留余量，避免引擎按 `CalcInputFrames` 多给帧数时越界
-/// （实证：引擎实际会多给到 2×latency+1，2048 为安全余量）。
-/// 缓冲余量：覆盖 PEQ 直接 FIR（≤2048 抽头 → 延迟 2047）+ Wide（1023）
-/// 等最坏链延迟组合（引擎按 `CalcInputFrames` 可能多给帧的安全余量）。
-const MAX_APO_LATENCY_SAMPLES: usize = 8192;
-
 /// `Reset`：正常重置，重置滤波器状态与过渡，保留配置链。
 ///
 /// `current_chain` 保持原链：引擎在设备切换/流停止时可能先 `Reset`
@@ -341,12 +334,12 @@ pub(crate) fn lock_for_process(
 
     // Step 5: 预分配过渡缓冲区（避免 RT 线程过渡首次 resize 扩容，
     //          EAPO 对齐：按 max_frame_count × max_ch 预分配充足容量）。
-    // 缓冲区额外预留 MAX_APO_LATENCY_SAMPLES，因为引擎按
-    // CalcInputFrames(output+latency) 提供的帧数可能超过 max_frame_count。
+    // 按 APO 契约与全路径 clamp，临时缓冲只需 max_frame_count 帧：
+    // process_audio、过渡路径与 checked_interleaved_slice 都以 frames <= max_frame_count 为界。
     let max_ch = pipeline_context
         .input_channels
         .max(pipeline_context.output_channels) as usize;
-    let frame_capacity = pipeline_context.max_frame_count + MAX_APO_LATENCY_SAMPLES;
+    let frame_capacity = pipeline_context.max_frame_count;
     let max_samples = frame_capacity * max_ch;
     let temp_buffer_old = vec![0.0f32; max_samples];
     let temp_buffer_new = vec![0.0f32; max_samples];
@@ -822,7 +815,7 @@ impl ApoObject {
             // 旧链 → temp_buffer_old。
             let mut old_ready = true;
             if let Some(old_chain) = outgoing.as_mut() {
-                // 过渡缓冲在 Lock 时已按(max_frame_count + 余量) × ch 预分配，
+                // 过渡缓冲在 Lock 时已按 max_frame_count × ch 预分配，
                 // 此处只允许容量内写入，禁止 resize（RT 零分配逻辑保证）。
                 let n = frames.saturating_mul(out_ch);
                 debug_assert!(
