@@ -34,12 +34,47 @@ const SAM_ALL: REG_SAM_FLAGS = REG_SAM_FLAGS(0x000F_003F); // KEY_ALL_ACCESS
 // 请求 KEY_ALL_ACCESS（含 CreateSubKey 位）会超权限被 RegCreateKeyExW 拒绝（0x80070005）。
 const SAM_SET_VALUE: REG_SAM_FLAGS = REG_SAM_FLAGS(0x0000_0002 | 0x0000_0001);
 
+/// ERROR_FILE_NOT_FOUND。
+const ERROR_FILE_NOT_FOUND: u32 = 2;
+/// ERROR_PATH_NOT_FOUND。
+const ERROR_PATH_NOT_FOUND: u32 = 3;
+/// ERROR_MORE_DATA：两次查询之间值变大时 `RegQueryValueExW` 返回该码。
+const ERROR_MORE_DATA: u32 = 234;
+/// `read_raw_value` 的最大尝试次数（首次查询大小 + 至多 3 次按 234 扩容重试）。
+const READ_VALUE_ATTEMPTS: usize = 4;
+
 fn win32_ok(err: WIN32_ERROR) -> Result<()> {
     if err.0 == 0 {
         Ok(())
     } else {
         Err(win32_err(err))
     }
+}
+
+/// 读取原始值字节与类型；`ERROR_MORE_DATA`（234）时按 API 回填的 size 扩容重试。
+///
+/// `query` 封装一次 `RegQueryValueExW`：缓冲区为 `None` 时只查询类型与大小，
+/// 为 `Some` 时读取数据；返回 0 表示成功，其余为 Win32 错误码。
+fn read_raw_value<F>(mut query: F) -> Result<(REG_VALUE_TYPE, Vec<u8>)>
+where
+    F: FnMut(Option<&mut [u8]>, &mut u32, &mut REG_VALUE_TYPE) -> WIN32_ERROR,
+{
+    let mut value_type = REG_VALUE_TYPE(0);
+    let mut size = 0u32;
+    win32_ok(query(None, &mut size, &mut value_type))?;
+    for _ in 0..READ_VALUE_ATTEMPTS {
+        let mut buf = vec![0u8; size as usize];
+        let mut read_size = size;
+        let err = query(Some(&mut buf), &mut read_size, &mut value_type);
+        if err.0 == ERROR_MORE_DATA {
+            size = read_size;
+            continue;
+        }
+        win32_ok(err)?;
+        buf.truncate(read_size as usize);
+        return Ok((value_type, buf));
+    }
+    Err(win32_err(WIN32_ERROR(ERROR_MORE_DATA)))
 }
 
 /// 注册表值类型化表示。
@@ -85,6 +120,24 @@ impl RegKey {
         let err = unsafe { RegOpenKeyExW(root, &sub_key, None, SAM_READ, &mut handle) };
         win32_ok(err)?;
         Ok(Self { handle })
+    }
+
+    /// 打开子键；键不存在（错误码 2/3）返回 `Ok(None)`，其余错误返回 `Err`。
+    ///
+    /// 保留「不存在」与「访问失败」的区分：调用方据此决定新建键还是上报权限错误。
+    pub fn open_if_exists(root: HKEY, sub_key: &str) -> Result<Option<Self>> {
+        let sub_key = HSTRING::from(sub_key);
+        let mut handle = HKEY::default();
+        // SAFETY: root 为预定义 HKEY 或本进程持有的有效句柄；sub_key 是存活至调用结束的
+        // NUL 结尾 HSTRING；&mut handle 仅为出参，成功后由 RegKey 接管其所有权。
+        let err = unsafe { RegOpenKeyExW(root, &sub_key, None, SAM_READ, &mut handle) };
+        if err.0 == 0 {
+            Ok(Some(Self { handle }))
+        } else if is_not_found(err) {
+            Ok(None)
+        } else {
+            Err(win32_err(err))
+        }
     }
 
     /// 创建或打开子键（KEY_ALL_ACCESS）。
@@ -144,38 +197,20 @@ impl RegKey {
     /// 自动识别类型读取。
     pub fn read_value(&self, name: &str) -> Result<RegValue> {
         let name = HSTRING::from(name);
-        let mut value_type = REG_VALUE_TYPE(0);
-        let mut size = 0u32;
-        // 第一次查询获取类型和大小
-        // SAFETY: self.handle 有效（RegKey 不变量）；name 为存活 HSTRING；
-        // 本调用只查询类型/大小（缓冲区传 None），不写入任何内存。
-        let err = unsafe {
-            RegQueryValueExW(
-                self.handle,
-                &name,
-                None,
-                Some(&mut value_type),
-                None,
-                Some(&mut size),
-            )
-        };
-        win32_ok(err)?;
-
-        let mut buf: Vec<u8> = vec![0u8; size as usize];
-        // SAFETY: buf 按上一次查询返回的 size 精确分配，且 size 传入时同步更新；
-        // name 与 self.handle 均有效，API 只会写入 buf 的前 size 字节。
-        let err = unsafe {
-            RegQueryValueExW(
-                self.handle,
-                &name,
-                None,
-                Some(&mut value_type),
-                Some(buf.as_mut_ptr()),
-                Some(&mut size),
-            )
-        };
-        win32_ok(err)?;
-        buf.truncate(size as usize);
+        let (value_type, buf) = read_raw_value(|buf, size, value_type| {
+            // SAFETY: self.handle 有效（RegKey 不变量）；name 为存活 HSTRING；
+            // buf 按上一次查询返回的 size 分配，API 只写入 buf 的前 size 字节。
+            unsafe {
+                RegQueryValueExW(
+                    self.handle,
+                    &name,
+                    None,
+                    Some(value_type),
+                    buf.map(|b| b.as_mut_ptr()),
+                    Some(size),
+                )
+            }
+        })?;
 
         let value = match value_type {
             t if t == REG_SZ || t == REG_VALUE_TYPE(0x0002 /* REG_EXPAND_SZ */) => {
@@ -263,8 +298,12 @@ impl RegKey {
     }
 
     /// 检查当前键下指定子键是否存在。
+    ///
+    /// - `Ok(true)`：子键存在；
+    /// - `Ok(false)`：子键不存在（错误码 2/3）；
+    /// - `Err`：访问失败等其它错误。
     pub fn key_exists_child(&self, sub_key: &str) -> Result<bool> {
-        Ok(Self::open(self.handle, sub_key).is_ok())
+        Ok(Self::open_if_exists(self.handle, sub_key)?.is_some())
     }
 
     /// 枚举所有子键名称。
@@ -426,6 +465,19 @@ impl RegKey {
         win32_ok(err)
     }
 
+    /// 按 [`RegValue`] 的类型写回值（`.reg` 备份恢复、事务回滚用）。
+    ///
+    /// `RegValue::Sz` 统一写 REG_SZ；读取时 REG_EXPAND_SZ 会归一为 `Sz`，写回后类型为 REG_SZ。
+    pub fn write_value(&self, name: &str, value: &RegValue) -> Result<()> {
+        match value {
+            RegValue::Sz(s) => self.write_sz(name, s),
+            RegValue::Dword(d) => self.write_dword(name, *d),
+            RegValue::Qword(q) => self.write_qword(name, *q),
+            RegValue::Binary(b) => self.write_binary(name, b),
+            RegValue::MultiSz(v) => self.write_multi_value(name, v),
+        }
+    }
+
     /// 写入 REG_MULTI_SZ（多字符串，双 null 结束）。
     ///
     /// APO 处理模式注册（EAPO DeviceAPOInfo.cpp 74-77/603-638）：
@@ -516,7 +568,7 @@ fn parse_multi_sz(buf: &[u8]) -> Vec<String> {
 
 /// 判断错误码是否为 FILE_NOT_FOUND(2)/PATH_NOT_FOUND(3)。
 fn is_not_found(err: WIN32_ERROR) -> bool {
-    err.0 == 2 || err.0 == 3
+    err.0 == ERROR_FILE_NOT_FOUND || err.0 == ERROR_PATH_NOT_FOUND
 }
 
 /// 拆分路径为根键 + 子键。
@@ -613,11 +665,9 @@ fn dump_key_recursive(
             Ok(value) => {
                 let display_name = if name.is_empty() { "@" } else { name };
                 match value {
-                    RegValue::Sz(s) => content.push_str(&format!(
-                        "\"{}\"=\"{}\"\r\n",
-                        display_name,
-                        s.replace('\\', "\\\\").replace('"', "\\\"")
-                    )),
+                    RegValue::Sz(s) => {
+                        content.push_str(&format!("\"{}\"={}\r\n", display_name, format_reg_sz(&s)))
+                    }
                     RegValue::Dword(d) => {
                         content.push_str(&format!("\"{}\"=dword:{:08x}\r\n", display_name, d))
                     }
@@ -662,7 +712,9 @@ fn dump_key_recursive(
                 }
             }
             Err(e) => {
-                log::warn!("save_to_file: 读取值 {name} 失败：{e}，备份不完整（调用方应视为警告）")
+                return Err(VxApoError::Registry(format!(
+                    "save_to_file: 读取值 {name} 失败：{e}"
+                )));
             }
         }
     }
@@ -676,6 +728,23 @@ fn dump_key_recursive(
     }
 
     Ok(())
+}
+
+/// `.reg` 的 REG_SZ 值文本：无控制字符时写引号转义文本，含控制字符时写 `hex(1)`。
+///
+/// `.reg` 引号文本无法表达换行/制表符，`hex(1)` 写 UTF-16LE 字节（含结尾 NUL），
+/// regedit 导入时还原为 REG_SZ。
+fn format_reg_sz(s: &str) -> String {
+    if s.chars().any(|c| c.is_control()) {
+        let mut hex: Vec<String> = Vec::new();
+        for u in s.encode_utf16().chain(std::iter::once(0)) {
+            hex.push(format!("{:02x}", (u & 0xFF) as u8));
+            hex.push(format!("{:02x}", (u >> 8) as u8));
+        }
+        format!("hex(1):{}", hex.join(","))
+    } else {
+        format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+    }
 }
 
 /// 根键 → `.reg` 文件头部名称（按实际根键写出）。
@@ -792,5 +861,246 @@ mod tests {
         assert!(content.contains("00,00,00,00"));
         // 每项 GUID 的 UTF-16LE hex 应出现（'{' = 7b 00）。
         assert!(content.contains("7b,00"));
+    }
+
+    #[test]
+    fn format_reg_sz_escapes_quotes_and_backslashes() {
+        assert_eq!(format_reg_sz(r#"a\"b"#), r#""a\\\"b""#);
+        assert_eq!(format_reg_sz("plain"), "\"plain\"");
+    }
+
+    #[test]
+    fn format_reg_sz_uses_hex1_for_control_chars() {
+        // 换行/制表符无法写进 .reg 引号文本，改 hex(1) 写 UTF-16LE + 结尾 NUL。
+        let text = format_reg_sz("a\nb\t");
+        assert!(text.starts_with("hex(1):"), "text={text}");
+        // 'a'=61 00, '\n'=0a 00, 'b'=62 00, '\t'=09 00, 结尾 00 00。
+        assert_eq!(text, "hex(1):61,00,0a,00,62,00,09,00,00,00");
+    }
+
+    #[test]
+    fn export_escapes_control_chars_in_sz() {
+        const EXPORT_KEY: &str = r"SOFTWARE\VxAPO_Test_Registry_ExportSz";
+
+        let _ = delete_tree(TEST_ROOT, EXPORT_KEY);
+        let key = RegKey::create(TEST_ROOT, EXPORT_KEY).unwrap();
+        key.write_sz("Quote", r#"a\"b"#).unwrap();
+        key.write_sz("Control", "line1\nline2\t").unwrap();
+        drop(key);
+
+        let path = std::env::temp_dir().join("vxapo_reg_export_sz_test.reg");
+        save_to_file(TEST_ROOT, EXPORT_KEY, &path.display().to_string()).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let content = String::from_utf16(
+            &bytes[2..]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let _ = std::fs::remove_file(&path);
+        let _ = delete_tree(TEST_ROOT, EXPORT_KEY);
+
+        assert!(content.contains(r#""Quote"="a\\\"b""#), "content={content}");
+        assert!(
+            content.contains(r#""Control"=hex(1):6c,00,69,00,6e,00,65,00,31,00,0a,00,6c,00,69,00,6e,00,65,00,32,00,09,00,00,00"#),
+            "content={content}"
+        );
+    }
+
+    #[test]
+    fn key_exists_child_missing_returns_false() {
+        const PARENT_KEY: &str = r"SOFTWARE\VxAPO_Test_Registry_Exists";
+
+        let _ = delete_tree(TEST_ROOT, PARENT_KEY);
+        let parent = RegKey::create(TEST_ROOT, PARENT_KEY).unwrap();
+        assert!(!parent.key_exists_child("NoSuchChild").unwrap());
+        drop(parent);
+        let _ = delete_tree(TEST_ROOT, PARENT_KEY);
+    }
+
+    #[test]
+    fn open_if_exists_distinguishes_missing_from_denied() {
+        use windows::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
+        use windows::Win32::Security::{DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR};
+        use windows::Win32::System::Registry::{
+            REG_SAM_FLAGS, RegGetKeySecurity, RegSetKeySecurity,
+        };
+        use windows::core::PCWSTR;
+
+        const PARENT_KEY: &str = r"SOFTWARE\VxAPO_Test_Registry_OpenIfExists";
+        const CHILD: &str = "Child";
+        // WRITE_DAC | READ_CONTROL（windows 绑定未导出该常量）。
+        const KEY_WRITE_DAC: REG_SAM_FLAGS = REG_SAM_FLAGS(0x0004_0000 | 0x0002_0000);
+
+        let _ = delete_tree(TEST_ROOT, PARENT_KEY);
+        let child_path = format!(r"{PARENT_KEY}\{CHILD}");
+        // 先建子键，再以只读方式持有父键，随后对子键设拒绝 DACL。
+        let child = RegKey::create(TEST_ROOT, &child_path).unwrap();
+        drop(child);
+        let parent = RegKey::open(TEST_ROOT, PARENT_KEY).unwrap();
+        // 不存在 → Ok(None)。
+        assert!(
+            RegKey::open_if_exists(TEST_ROOT, &format!(r"{PARENT_KEY}\Missing"))
+                .unwrap()
+                .is_none()
+        );
+
+        // 把 Child 的 DACL 改成拒绝 Everyone 读取，验证访问被拒返回 Err。
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        let sddl = windows::core::HSTRING::from("D:P(A;;KA;;;SY)(A;;KA;;;BA)");
+        // SAFETY: 常量 SDDL 文本以 NUL 结尾的 HSTRING 传入；出参 sd 由 API 分配，
+        // 由下方 LocalFree 释放。
+        unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                PCWSTR(sddl.as_ptr()),
+                1,
+                &mut sd,
+                None,
+            )
+        }
+        .expect("SDDL 解析");
+        // 打开 Child 的写 DACL 权限（在设置拒绝 DACL 之前打开）。
+        let child_dac = {
+            let path = windows::core::HSTRING::from(&child_path);
+            let mut handle = HKEY::default();
+            // SAFETY: TEST_ROOT 有效、path 存活，handle 为出参；仅申请 KEY_WRITE_DAC。
+            let err = unsafe { RegOpenKeyExW(TEST_ROOT, &path, None, KEY_WRITE_DAC, &mut handle) };
+            assert_eq!(err.0, 0, "打开 Child 写 DACL 失败：{err:?}");
+            RegKey { handle }
+        };
+        // 备份原 DACL，测试结束恢复，避免留下拒绝访问的测试键。
+        let mut needed = 0u32;
+        // SAFETY: 首次查询仅取所需大小，不写缓冲区。
+        let first = unsafe {
+            RegGetKeySecurity(
+                child_dac.handle,
+                DACL_SECURITY_INFORMATION,
+                None,
+                &mut needed,
+            )
+        };
+        assert_eq!(
+            first.0, 122,
+            "首次查询应返回 ERROR_INSUFFICIENT_BUFFER：{first:?}"
+        );
+        // 安全描述符需要指针对齐，按 u64 分配（长度向上取整）。
+        let words = (needed as usize).div_ceil(8);
+        let mut original = vec![0u64; words];
+        // SAFETY: original 按 API 返回的大小分配。
+        let second = unsafe {
+            RegGetKeySecurity(
+                child_dac.handle,
+                DACL_SECURITY_INFORMATION,
+                Some(PSECURITY_DESCRIPTOR(original.as_mut_ptr() as *mut _)),
+                &mut needed,
+            )
+        };
+        assert_eq!(second.0, 0, "读取原 DACL 失败：{second:?}");
+        // SAFETY: sd 为 API 返回的有效安全描述符；child_dac.handle 有效。
+        let set = unsafe { RegSetKeySecurity(child_dac.handle, DACL_SECURITY_INFORMATION, sd) };
+        assert_eq!(set.0, 0, "设置 DACL 失败：{set:?}");
+        let denied = RegKey::open_if_exists(TEST_ROOT, &format!(r"{PARENT_KEY}\{CHILD}"));
+        // 恢复原 DACL 后清理。
+        // SAFETY: original 为原 DACL 副本，长度与格式由 API 给出。
+        let restore = unsafe {
+            RegSetKeySecurity(
+                child_dac.handle,
+                DACL_SECURITY_INFORMATION,
+                PSECURITY_DESCRIPTOR(original.as_mut_ptr() as *mut _),
+            )
+        };
+        assert_eq!(restore.0, 0, "恢复 DACL 失败：{restore:?}");
+        // SAFETY: sd 由 ConvertStringSecurityDescriptorToSecurityDescriptorW 分配。
+        unsafe {
+            let _ = windows::Win32::Foundation::LocalFree(Some(
+                windows::Win32::Foundation::HLOCAL(sd.0),
+            ));
+        }
+        drop(child_dac);
+        drop(parent);
+        let _ = delete_tree(TEST_ROOT, PARENT_KEY);
+
+        assert!(
+            denied.is_err(),
+            "访问被拒时必须返回 Err，不能折叠成 Ok(None)"
+        );
+        // 错误文本保留系统错误码（0x80070005 访问被拒），不是 2/3 不存在。
+        let msg = denied.unwrap_err().to_string();
+        assert!(msg.contains("0x80070005"), "msg={msg}");
+    }
+
+    #[test]
+    fn read_raw_value_retries_on_more_data() {
+        // 模拟两次查询之间值变大：第一次读返回 234 并回填更大 size，第二次成功。
+        let mut calls = 0usize;
+        let mut sizes = vec![4u32, 8u32];
+        let mut data = b"abcdefgh".to_vec();
+        let result = read_raw_value(|buf, size, _ty| {
+            calls += 1;
+            if buf.is_none() {
+                *size = sizes[0];
+                return WIN32_ERROR(0);
+            }
+            let cap = *size as usize;
+            if cap < data.len() {
+                *size = data.len() as u32;
+                return WIN32_ERROR(ERROR_MORE_DATA);
+            }
+            let dst = buf.unwrap();
+            dst[..data.len()].copy_from_slice(&data);
+            *size = data.len() as u32;
+            let _ = &mut sizes;
+            WIN32_ERROR(0)
+        });
+        assert!(
+            result.is_ok(),
+            "234 后应按回填 size 扩容重试成功：{result:?}"
+        );
+        assert_eq!(result.unwrap().1, data);
+        assert_eq!(calls, 3);
+        data.clear();
+    }
+
+    #[test]
+    fn read_raw_value_gives_up_after_attempts() {
+        let mut calls = 0usize;
+        let result = read_raw_value(|_buf, size, _ty| {
+            calls += 1;
+            *size = 16;
+            if calls == 1 {
+                WIN32_ERROR(0)
+            } else {
+                WIN32_ERROR(ERROR_MORE_DATA)
+            }
+        });
+        assert!(result.is_err(), "持续 234 应在重试上限后返回 Err");
+        assert_eq!(calls, 1 + READ_VALUE_ATTEMPTS);
+    }
+
+    #[test]
+    fn write_value_roundtrips_every_type() {
+        const WRITE_KEY: &str = r"SOFTWARE\VxAPO_Test_Registry_WriteValue";
+
+        let _ = delete_tree(TEST_ROOT, WRITE_KEY);
+        let key = RegKey::create(TEST_ROOT, WRITE_KEY).unwrap();
+        let values = [
+            ("Sz", RegValue::Sz("text".to_string())),
+            ("Dword", RegValue::Dword(7)),
+            ("Qword", RegValue::Qword(9)),
+            ("Binary", RegValue::Binary(vec![1, 2, 3])),
+            (
+                "MultiSz",
+                RegValue::MultiSz(vec!["a".to_string(), "b".to_string()]),
+            ),
+        ];
+        for (name, value) in &values {
+            key.write_value(name, value).unwrap();
+            assert_eq!(&key.read_value(name).unwrap(), value, "name={name}");
+        }
+        drop(key);
+        let _ = delete_tree(TEST_ROOT, WRITE_KEY);
     }
 }
