@@ -20,7 +20,8 @@ impl FileModel {
         // peq 段数按声道分组统计。有 `channels` 的段计入对应声道，无
         // `channels` 的段计入共享预算（各声道 / 共享分别 ≤ MAX_PEQ_BANDS）。
         let mut shared_peq_bands = 0usize;
-        let mut channel_peq_bands: HashMap<String, usize> = HashMap::new();
+        // 按首次出现顺序记录声道，超限报错取固定顺序的首个声道。
+        let mut channel_peq_bands: Vec<(String, usize)> = Vec::new();
         for e in &effects {
             let EffectParams::Peq(p) = &e.params else {
                 continue;
@@ -29,7 +30,10 @@ impl FileModel {
             match &e.channels {
                 Some(names) if !names.is_empty() => {
                     for name in names {
-                        *channel_peq_bands.entry(name.clone()).or_insert(0) += n;
+                        match channel_peq_bands.iter_mut().find(|(ch, _)| ch == name) {
+                            Some((_, count)) => *count += n,
+                            None => channel_peq_bands.push((name.clone(), n)),
+                        }
                     }
                 }
                 _ => shared_peq_bands += n,
@@ -43,7 +47,7 @@ impl FileModel {
                 ),
             ));
         }
-        if let Some((name, count)) = channel_peq_bands.iter().find(|(_, c)| **c > MAX_PEQ_BANDS) {
+        if let Some((name, count)) = channel_peq_bands.iter().find(|(_, c)| *c > MAX_PEQ_BANDS) {
             return Err(model_err(
                 file,
                 format!("channel '{name}' peq bands count {count} exceeds max {MAX_PEQ_BANDS}"),

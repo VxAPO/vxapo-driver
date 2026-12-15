@@ -280,6 +280,28 @@ fn total_peq_band_cap_enforced() {
     );
 }
 
+/// 双声道同时超限时按首次出现顺序报首个声道，结果稳定可复现。
+#[test]
+fn per_channel_peq_cap_error_order_is_stable() {
+    let mut toml = String::new();
+    for ch in ["R", "L"] {
+        for _ in 0..2 {
+            toml.push_str("[[effects]]\ntype = \"peq\"\nchannels = [\"");
+            toml.push_str(ch);
+            toml.push_str("\"]\n");
+            for _ in 0..16 {
+                toml.push_str("[[effects.bands]]\nfc = 1000\ngain_db = 1.0\nq = 1.0\n");
+            }
+        }
+    }
+    let err = convert(&toml).unwrap_err().to_string();
+    assert!(err.contains("channel 'R'"), "{err}");
+    for _ in 0..10 {
+        let again = convert(&toml).unwrap_err().to_string();
+        assert_eq!(again, err, "超限报错声道必须稳定");
+    }
+}
+
 #[test]
 fn per_channel_peq_band_cap() {
     let mut s = String::new();
