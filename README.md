@@ -181,7 +181,7 @@ App / CLI / Driver 共享同一份配置契约，三者的行为必须一致：
 测试规模与运行方式：
 
 ```bash
-cargo test              # 579 passed（1 ignored）；release：569 passed（1 ignored）
+cargo test              # 580 passed（1 ignored）；release：570 passed（1 ignored）
 cargo build --tests     # 构建测试目标（预期 0 告警）
 cargo clippy --all-targets -- -D warnings   # 预期退出码 0
 ```
@@ -274,7 +274,7 @@ them.** This section lists the practices and where each can be checked.
 | Typed windows-rs bindings instead of hand-written COM plumbing | APO interfaces from windows-rs 0.62 `Win32::Media::Audio::Apo` (incl. `*_Impl` traits); `ClassFactory` uses `#[implement]` for vtables and reference counting | `object/factory.rs` |
 | `unsafe` confined to the FFI boundary, documented per site | 515 occurrences / 43 files (mostly `aggregate/vtable.rs`, `audiodg/service.rs`, `dll_exports.rs`, `factory.rs`, `process/rt_process.rs`) with 412 `// SAFETY:` notes; the only hand-written vtable offsets are in the COM aggregate shell (the engine requires fixed multi-interface offsets there), with the layout rationale documented on site | `src/` (search `unsafe`), `object/apo/aggregate.rs` |
 | Real-time constraints encoded in the type system | `unsafe trait RtSafe` constrains RT-reachable methods (reached through `Filter::process` and `Chain::process`) to no allocation, no locking, no I/O and no panics; the `Filter` trait is bounded by it, and `Chain` plus every built-in filter implement it. `RtCopy` constrains value types; `RealtimeContext` is a zero-sized compile-time witness and the RT entry creates `RtGuard` to mark RT context; release builds use `panic = "abort"`; zero-allocation chain | `pipeline/realtime/`, `pipeline/chain.rs` |
-| Tests and warning-free builds as the regression baseline | **579** tests pass (1 ignored, hardware-dependent); release: 569 passed / 1 ignored; `cargo build` and `cargo build --tests` report zero warnings; `cargo clippy --all-targets -- -D warnings` exits 0 | `cargo test`, `cargo test --release`, `cargo build --tests`, `cargo clippy` |
+| Tests and warning-free builds as the regression baseline | **580** tests pass (1 ignored, hardware-dependent); release: 570 passed / 1 ignored; `cargo build` and `cargo build --tests` report zero warnings; `cargo clippy --all-targets -- -D warnings` exits 0 | `cargo test`, `cargo test --release`, `cargo build --tests`, `cargo clippy` |
 
 ## 2 · Differences from Equalizer APO
 
@@ -457,7 +457,7 @@ App, CLI and Driver share one configuration contract and must stay consistent:
 Scale and invocation:
 
 ```bash
-cargo test              # 579 passed (1 ignored); release: 569 passed (1 ignored)
+cargo test              # 580 passed (1 ignored); release: 570 passed (1 ignored)
 cargo build --tests     # build test targets (expect zero warnings)
 cargo clippy --all-targets -- -D warnings   # expect exit 0
 ```

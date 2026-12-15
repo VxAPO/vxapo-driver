@@ -106,8 +106,8 @@ rustfmt 的输出随版本漂移。**不要**把升级和格式化混在一起�
 ## 7. 质量基线（改动前后都不得回退）
 
 ```sh
-cargo test                                   # 579 passed; 0 failed; 1 ignored
-cargo test --release                         # 569 passed; 0 failed; 1 ignored
+cargo test                                   # 580 passed; 0 failed; 1 ignored
+cargo test --release                         # 570 passed; 0 failed; 1 ignored
 cargo clippy --all-targets -- -D warnings    # 退出码 0
 cargo fmt --all -- --check                   # 退出码 0
 ```
