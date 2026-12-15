@@ -171,7 +171,7 @@ fn build_chain(
                 .collect()
         });
 
-        let filter = create_from_model(effect, ctx);
+        let filter = create_from_model(effect);
         let filter: Box<dyn Filter> = match indices {
             Some(idx) => Box::new(ChannelScopedFilter::new(filter, idx)),
             None => filter,
@@ -202,7 +202,7 @@ fn push_peq_merged(
             bands,
         }),
     };
-    let filter = create_from_model(&effect, ctx);
+    let filter = create_from_model(&effect);
     let filter: Box<dyn Filter> = match channels.as_ref() {
         Some(names) => {
             let indices: Vec<usize> = names
@@ -234,7 +234,6 @@ mod tests {
             device_type: DeviceType::Render,
             stage: ProcessingStage::None,
             variables: HashMap::new(),
-            loudness_enabled: std::cell::Cell::new(true),
             rt_marker: std::marker::PhantomData,
         }
     }

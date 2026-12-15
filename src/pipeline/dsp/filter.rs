@@ -202,8 +202,6 @@ pub struct DspContext {
     /// 变量存储（`Eval:` 命令变量）。
     #[allow(dead_code)]
     pub variables: HashMap<String, f64>,
-    /// 响度补偿开关（默认开；`Loudness: off` 由 config 层关闭，APP 未来接口）。
-    pub loudness_enabled: std::cell::Cell<bool>,
     /// RT 编译期见证：标记此配置服务于实时路径。
     pub rt_marker: PhantomData<RealtimeContext>,
 }
@@ -245,7 +243,6 @@ mod tests {
             device_type: DeviceType::Render,
             stage: ProcessingStage::None,
             variables: HashMap::new(),
-            loudness_enabled: std::cell::Cell::new(true),
             rt_marker: std::marker::PhantomData,
         }
     }

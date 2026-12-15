@@ -37,8 +37,6 @@ pub struct LoudnessFilter {
     biquads: Vec<BiquadFilter>,
     /// 本滤波器作用的平面通道槽位（`Channel:` 选择，空 = 顺序 0..N）。
     channel_indices: Vec<usize>,
-    /// 补偿开关（默认开；关 = 无补偿，直通）。
-    enabled: bool,
 }
 
 /// ISO 226 标准 1/3 倍频程中心频率。
@@ -59,30 +57,13 @@ impl LoudnessFilter {
             reference_phon,
             biquads: Vec::new(),
             channel_indices: Vec::new(),
-            enabled: true,
         }
-    }
-
-    /// 设置补偿开关（`Loudness: on|off` / APP 未来接口）。
-    pub fn set_enabled(&mut self, enabled: bool) {
-        self.enabled = enabled;
-    }
-
-    /// 当前开关状态。
-    #[cfg(test)]
-    pub fn enabled(&self) -> bool {
-        self.enabled
     }
 }
 
 impl Filter for LoudnessFilter {
     fn initialize(&mut self, sample_rate: u32, channel_names: &[String]) -> Option<Vec<String>> {
         self.biquads.clear();
-
-        // 开关关 → 无补偿（直通，不建任何 biquad）。
-        if !self.enabled {
-            return None;
-        }
 
         let diff = self.phon - self.reference_phon;
         if diff.abs() < 0.1 {
@@ -214,27 +195,6 @@ mod tests {
     fn latency_zero() {
         let filter = LoudnessFilter::new(40.0, 80.0);
         assert_eq!(filter.latency(), 0);
-    }
-
-    #[test]
-    fn enabled_by_default() {
-        let filter = LoudnessFilter::new(40.0, 80.0);
-        assert!(filter.enabled());
-    }
-
-    #[test]
-    fn disabled_switch_is_passthrough() {
-        let mut filter = LoudnessFilter::new(40.0, 80.0);
-        filter.set_enabled(false);
-        assert!(!filter.enabled());
-        filter.initialize(48000, &stereo_names());
-
-        // 关 → 无 biquad、逐位直通。
-        assert!(filter.biquads.is_empty());
-        let mut samples = vec![vec![1.0, 2.0, 3.0], vec![0.5, 1.0, 1.5]];
-        let input = samples.clone();
-        filter.process(&mut samples, 3);
-        assert_eq!(samples, input);
     }
 
     /// 等响补偿方向：目标声压级低于参考级时低频取正增益（小音量提升低频），

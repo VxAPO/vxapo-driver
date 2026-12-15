@@ -231,7 +231,6 @@ pub(crate) fn lock_for_process(
         device_type: DeviceType::Render,
         stage: ProcessingStage::None,
         variables: std::collections::HashMap::new(),
-        loudness_enabled: std::cell::Cell::new(true),
         rt_marker: std::marker::PhantomData,
     };
 
