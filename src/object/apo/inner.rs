@@ -124,7 +124,7 @@ impl ApoObjectInner {
 
 /// 从 PipelineContext 构建 DspContext（共享逻辑，LockForProcess / hot_reload 用）。
 pub(crate) fn build_dsp_context(ctx: &PipelineContext) -> DspContext {
-    let channel_names = get_channel_names(ctx.channel_mask);
+    let channel_names = get_channel_names(ctx.channel_mask, ctx.output_channels);
     DspContext {
         sample_rate: ctx.sample_rate,
         channel_count: ctx.input_channels,

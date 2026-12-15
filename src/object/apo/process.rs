@@ -205,11 +205,18 @@ pub(crate) fn lock_for_process(
     let format = extract_descriptor_format(input_descriptor)?;
     let output_format = extract_descriptor_format(output_descriptor)?;
 
-    // EAPO render 掩码语义（372-383）：channelMask = out 格式掩码；
-    // out 掩码为 0 且 in/out 通道数相同 → 回退输入掩码。
+    // render 掩码语义：channelMask = out 格式掩码；out 掩码为 0 且 in/out 通道数
+    // 相同 → 回退输入掩码；仍为 0 → 按输出通道数取标准布局兜底（无标准布局时
+    // 由 get_channel_names 生成位置名）。
     let mut channel_mask = output_format.channel_mask;
     if channel_mask == 0 && format.channels == output_format.channels {
         channel_mask = format.channel_mask;
+    }
+    if channel_mask == 0 {
+        channel_mask = crate::sys::audio_defs::default_channel_mask(output_format.channels);
+    }
+    if channel_mask == 0 {
+        channel_mask = crate::sys::audio_defs::default_channel_mask(format.channels);
     }
 
     // Step 2: 构建 PipelineContext + DspContext。
@@ -222,7 +229,7 @@ pub(crate) fn lock_for_process(
         bits_per_sample: format.bits_per_sample,
     };
 
-    let channel_names = get_channel_names(channel_mask);
+    let channel_names = get_channel_names(channel_mask, output_format.channels);
     let dsp_ctx = DspContext {
         sample_rate: format.sample_rate,
         channel_count: format.channels,

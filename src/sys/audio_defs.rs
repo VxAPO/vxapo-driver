@@ -115,15 +115,14 @@ pub fn default_channel_mask(channels: u32) -> u32 {
     }
 }
 
-/// 掩码 → 短名通道列表（L/R/C/LFE/BL/BR/SL/SR，按标准位顺序）。
+/// 掩码 → 通道名列表（L/R/C/LFE/BL/BR/SL/SR，按标准位顺序）。
 ///
-/// 严格按掩码位映射，未命中位不补。
-/// 掩码为 0 时按通道数兜底到 `default_channel_mask` 后重试。
-pub fn get_channel_names(mask: u32) -> Vec<String> {
+/// 掩码为 0 时先按 `channels` 取 `default_channel_mask` 兜底。掩码位命名的
+/// 名字在前，数量不足 `channels` 时按槽位顺序补 `CH{槽位序号}`（1 起始）；
+/// 超过 `channels` 的位被截断。通道数无标准布局（3/5/7）时整组为 `CH1..CHn`。
+pub fn get_channel_names(mask: u32, channels: u32) -> Vec<String> {
     let mask = if mask == 0 {
-        // 兜底需要通道数，此处仅处理 mask==0 的情况：
-        // 调用方应传入非零掩码；若为 0 我们无法推断通道数，返回空列表。
-        return Vec::new();
+        default_channel_mask(channels)
     } else {
         mask
     };
@@ -140,11 +139,22 @@ pub fn get_channel_names(mask: u32) -> Vec<String> {
         ("SR", SPEAKER_SIDE_RIGHT),
     ];
 
-    MAPPINGS
+    let mut names: Vec<String> = MAPPINGS
         .iter()
         .filter(|(_, bit)| mask & bit != 0)
         .map(|(name, _)| (*name).to_owned())
-        .collect()
+        .collect();
+    let target = channels as usize;
+    if target == 0 {
+        return names;
+    }
+    names.truncate(target);
+    let mut slot = names.len() + 1;
+    while names.len() < target {
+        names.push(format!("CH{slot}"));
+        slot += 1;
+    }
+    names
 }
 
 // ══════════════════════════════════════════════════════════════════════════════
@@ -213,38 +223,70 @@ mod tests {
 
     #[test]
     fn channel_names_stereo() {
-        let names = get_channel_names(KSAUDIO_SPEAKER_STEREO);
+        let names = get_channel_names(KSAUDIO_SPEAKER_STEREO, 2);
         assert_eq!(names, vec!["L", "R"]);
     }
 
     #[test]
     fn channel_names_51() {
-        let names = get_channel_names(KSAUDIO_SPEAKER_5POINT1);
+        let names = get_channel_names(KSAUDIO_SPEAKER_5POINT1, 6);
         assert_eq!(names, vec!["L", "R", "C", "LFE", "BL", "BR"]);
     }
 
     #[test]
     fn channel_names_71() {
-        let names = get_channel_names(KSAUDIO_SPEAKER_7POINT1);
+        let names = get_channel_names(KSAUDIO_SPEAKER_7POINT1, 8);
         assert_eq!(names, vec!["L", "R", "C", "LFE", "BL", "BR", "SL", "SR"]);
     }
 
     #[test]
     fn channel_names_mono() {
-        let names = get_channel_names(KSAUDIO_SPEAKER_MONO);
+        let names = get_channel_names(KSAUDIO_SPEAKER_MONO, 1);
         assert_eq!(names, vec!["C"]);
     }
 
     #[test]
     fn channel_names_unknown_bit_ignored() {
-        // 0x80000 未定义位应被忽略（未命中位不补）
-        let names = get_channel_names(SPEAKER_FRONT_LEFT | 0x80000);
+        // 0x80000 未定义位应被忽略（未命中位不补）。
+        let names = get_channel_names(SPEAKER_FRONT_LEFT | 0x80000, 1);
         assert_eq!(names, vec!["L"]);
     }
 
+    /// 掩码为 0 时按通道数取标准布局兜底；无标准布局的通道数生成位置名。
     #[test]
-    fn channel_names_zero_mask_returns_empty() {
-        let names = get_channel_names(0);
-        assert!(names.is_empty());
+    fn channel_names_zero_mask_falls_back_by_channel_count() {
+        assert_eq!(get_channel_names(0, 1), vec!["C"]);
+        assert_eq!(get_channel_names(0, 2), vec!["L", "R"]);
+        assert_eq!(get_channel_names(0, 4), vec!["L", "R", "BL", "BR"]);
+        assert_eq!(
+            get_channel_names(0, 6),
+            vec!["L", "R", "C", "LFE", "BL", "BR"]
+        );
+        assert_eq!(
+            get_channel_names(0, 8),
+            vec!["L", "R", "C", "LFE", "BL", "BR", "SL", "SR"]
+        );
+        assert_eq!(get_channel_names(0, 3), vec!["CH1", "CH2", "CH3"]);
+        assert_eq!(
+            get_channel_names(0, 5),
+            vec!["CH1", "CH2", "CH3", "CH4", "CH5"]
+        );
+        assert_eq!(
+            get_channel_names(0, 7),
+            vec!["CH1", "CH2", "CH3", "CH4", "CH5", "CH6", "CH7"]
+        );
+    }
+
+    /// 掩码位数少于通道数时补位置名；位数多于通道数时截断到通道数。
+    #[test]
+    fn channel_names_pads_and_truncates_to_channel_count() {
+        assert_eq!(
+            get_channel_names(KSAUDIO_SPEAKER_STEREO, 6),
+            vec!["L", "R", "CH3", "CH4", "CH5", "CH6"]
+        );
+        assert_eq!(
+            get_channel_names(KSAUDIO_SPEAKER_5POINT1, 2),
+            vec!["L", "R"]
+        );
     }
 }

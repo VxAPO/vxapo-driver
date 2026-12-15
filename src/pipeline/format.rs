@@ -36,7 +36,12 @@ pub(crate) fn format_from_wave_format(wf: &WAVEFORMATEX) -> AudioFormat {
         let ext = wf as *const WAVEFORMATEX as *const WAVEFORMATEXTENSIBLE;
         // SAFETY: cbSize>=22 已由调用方校验，dwChannelMask 落在
         // WAVEFORMATEXTENSIBLE 内；read_unaligned 容忍非对齐指针。
-        unsafe { std::ptr::read_unaligned(std::ptr::addr_of!((*ext).dwChannelMask)) }
+        let mask = unsafe { std::ptr::read_unaligned(std::ptr::addr_of!((*ext).dwChannelMask)) };
+        if mask == 0 {
+            crate::sys::audio_defs::default_channel_mask(channels)
+        } else {
+            mask
+        }
     } else {
         crate::sys::audio_defs::default_channel_mask(channels)
     };
@@ -167,6 +172,27 @@ mod tests {
         let f = format_from_wave_format(wf);
         assert_eq!(f.channels, 6);
         assert_eq!(f.channel_mask, 0x3F);
+    }
+
+    /// WAVEFORMATEXTENSIBLE 且 dwChannelMask=0：按通道数取标准布局兜底。
+    #[test]
+    fn extensible_zero_mask_falls_back_by_channel_count() {
+        // SAFETY: WAVEFORMATEXTENSIBLE 是 repr(C) POD，全零位模式合法（随后逐字段赋值）。
+        let mut ext: WAVEFORMATEXTENSIBLE = unsafe { std::mem::zeroed() };
+        ext.Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE;
+        ext.Format.nChannels = 2;
+        ext.Format.nSamplesPerSec = 48_000;
+        ext.Format.wBitsPerSample = 32;
+        ext.Format.cbSize = 22;
+        ext.Samples.wValidBitsPerSample = 32;
+        ext.dwChannelMask = 0;
+        ext.SubFormat = KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
+
+        // SAFETY: ext 在本作用域内存活，WAVEFORMATEX 是 WAVEFORMATEXTENSIBLE 的首字段。
+        let wf = unsafe { &*(&ext as *const WAVEFORMATEXTENSIBLE as *const WAVEFORMATEX) };
+        let f = format_from_wave_format(wf);
+        assert_eq!(f.channels, 2);
+        assert_eq!(f.channel_mask, 0x3, "2 声道 mask=0 应兜底为 STEREO");
     }
 
     #[test]
