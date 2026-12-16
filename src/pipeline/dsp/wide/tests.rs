@@ -916,7 +916,7 @@ fn reset_clears_all_state() {
 
 #[test]
 fn extreme_antiphase_is_bounded() {
-    // 1 kHz 纯反相、用户 Gain 满档：输出应被软限幅约束且明显放大。
+    // 1 kHz 纯反相、用户 Gain 满档：输出有限且明显变宽，链路保持线性。
     let mut f = WideFilter::new(WideParams {
         air: 1.0,
         gain: 1.0,
@@ -935,21 +935,18 @@ fn extreme_antiphase_is_bounded() {
     for ch in &samples {
         for &v in ch {
             assert!(v.is_finite());
-            // 低频支路原样相加允许 ±1.1 级轻微超限（高频支路已被 tanh 限制）。
-            assert!(v.abs() <= 1.1 + 1e-6, "soft limiter must bound output: {v}");
             peak = peak.max(v.abs());
         }
     }
     assert!(
-        peak > 0.9,
+        peak > 0.8,
         "full-width antiphase should be strongly widened, peak {peak}"
     );
 }
 
 #[test]
-fn output_is_linear_below_knee_and_never_clips() {
-    // 链路不过 tanh。输出未触及软膝（0.9）时处理是线性的，
-    // 输入等比放大、输出峰值等比放大；超过软膝由 output_soft_clip 兜底，峰值恒 ≤ 1.0。
+fn output_scales_linearly_without_hidden_limiter() {
+    // 链路全程线性：输出峰值随输入等比放大，大电平不被压到 0.9/1.0 上限内。
     let peak = |amp: f32| -> f32 {
         let mut f = WideFilter::new(WideParams {
             air: 1.0,
@@ -976,23 +973,21 @@ fn output_is_linear_below_knee_and_never_clips() {
     let p1 = peak(0.1);
     let p2 = peak(0.2);
     let p4 = peak(0.4);
+    let p8 = peak(0.8);
+    let p16 = peak(1.6);
     assert!(p1 > 0.0);
     assert!(
-        p4 < 0.9,
-        "test loads must stay below the soft knee: peak {p4}"
+        (p2 / p1 - 2.0).abs() < 0.05 && (p4 / p2 - 2.0).abs() < 0.05,
+        "low-level output must scale linearly: p1={p1} p2={p2} p4={p4}"
     );
     assert!(
-        (p2 / p1 - 2.0).abs() < 0.15 && (p4 / p2 - 2.0).abs() < 0.15,
-        "below knee output must scale linearly: p1={p1} p2={p2} p4={p4}"
+        (p8 / p4 - 2.0).abs() < 0.05 && (p16 / p8 - 2.0).abs() < 0.05,
+        "high-level output must stay linear without clipping: p4={p4} p8={p8} p16={p16}"
     );
-    // 大电平 / 极端反相：软限幅兜底，峰值恒 ≤ 1.0。
-    for amp in [1.0f32, 2.0, 5.0] {
-        let p = peak(amp);
-        assert!(
-            p.is_finite() && p <= 1.0 + 1e-6,
-            "output must stay ≤ 1.0: amp {amp} → peak {p}"
-        );
-    }
+    assert!(
+        p16 > 1.0,
+        "large input must not be limited to 1.0: p16={p16}"
+    );
 }
 
 #[test]

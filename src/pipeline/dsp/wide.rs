@@ -11,8 +11,10 @@
 //!    泛音区按 `side_itd` 缩放分数延迟；中低频侧内容直通保持实体感）；
 //! 3. 处理增量（air + 侧相对原始高频的差）先过一阶高通
 //!    （截止 = 分频点，6dB/oct）；原始高频与增量同步延迟 1 样本叠加，
-//!    保持同一时间基准；
-//! 4. 低频 + 高频叠加后输出端软膝限幅兜底。
+//!    保持同一时间基准。
+//!
+//! 链路全程线性：air 只衰减、gain 只衰减低频、side_itd 只做延迟，没有增益提升，
+//! 输出不做隐藏限幅；需要峰值保护由链尾 leveler / preamp 负责。
 //!
 //! 配置模型（`[[effects]] type = "wide"`）：`gain` / `air` / `side_itd` /
 //! `crossover_hz`。
@@ -91,19 +93,6 @@ const AIR_SHELF_FC_MAX_HZ: f32 = 4000.0;
 /// Bessel 低通截止（Hz，air 0→1：16k → 10k），滚降起点提前、更接近 f² 曲线。
 const AIR_LP_FC_MIN_HZ: f32 = 16000.0;
 const AIR_LP_FC_MAX_HZ: f32 = 10000.0;
-
-/// 输出端软膝限幅：|x| <= 0.9 线性直通（低音/正常电平不动），
-/// 超出部分用 tanh 圆角压缩，输出上限 1.0，防止高频增益下硬削波。
-#[inline]
-fn output_soft_clip(x: f32) -> f32 {
-    const KNEE: f32 = 0.9;
-    let a = x.abs();
-    if a <= KNEE {
-        x
-    } else {
-        x.signum() * (KNEE + (a - KNEE).tanh() * (1.0 - KNEE))
-    }
-}
 
 /// 空气吸收级联（按物理曲线的极高频渐进衰减）：
 /// 高频架（RBJ HighShelf，Q=0.707，4k~5.5k）微调极高频泛音，
@@ -695,8 +684,8 @@ impl Filter for WideFilter {
             let low_r = self
                 .low_shelf_r
                 .process_sample(&self.low_shelf_coeffs, dry_r);
-            samples[l][f] = output_soft_clip(low_l + dl_prev);
-            samples[r][f] = output_soft_clip(low_r + dr_prev);
+            samples[l][f] = low_l + dl_prev;
+            samples[r][f] = low_r + dr_prev;
         }
     }
 
